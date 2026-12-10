@@ -15,19 +15,20 @@
 # /opt/geofence-tools (copies WifiSetupGui/JournalGui from the admin tree as
 # source, then writes save-wifi helpers directly into /opt).
 #
-# Run as root after ConfigureRaspberry.sh / InstallService.sh:
+# Run as root after SetupBase.sh / InstallService.sh:
 #   sudo bash SetupTrinityUser.sh
 #
 # SSH keys: edit ssh_keys (one public key per line), then re-run this script.
 
 set -e
 
-# WinSCP often uploads CRLF; that breaks .desktop files ("Invalid desktop entry file").
+# WinSCP often uploads CRLF; that breaks bash ("syntax error near do") and .desktop files.
 # Strip this script in place (keep same path so SCRIPT_DIR still finds app files), then re-exec.
-if grep -q $'\r' "$0" 2>/dev/null; then
-    _self="$(readlink -f "$0" 2>/dev/null || realpath "$0" 2>/dev/null || echo "$0")"
+_self="$(readlink -f "$0" 2>/dev/null || realpath "$0" 2>/dev/null || echo "$0")"
+if grep -q $'\r' "$_self" 2>/dev/null || file "$_self" 2>/dev/null | grep -qi 'CRLF\|with CR'; then
     tr -d '\r' < "$_self" > "${_self}.lf"
     mv "${_self}.lf" "$_self"
+    chmod +x "$_self" 2>/dev/null || true
     exec bash "$_self" "$@"
 fi
 
@@ -38,15 +39,14 @@ APP_DIR="/home/${SERVICE_USER}/GeoFenceBase"
 SECURE_DIR="/home/${SERVICE_USER}/Secure"
 VENV_PYTHON="/home/${SERVICE_USER}/venv312/bin/python"
 TOOLS_DIR="/opt/geofence-tools"
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 # Keys file next to this script, or already under APP_DIR
 SSH_KEYS_FILE=""
-for cand in "$SCRIPT_DIR/ssh_keys" "$APP_DIR/ssh_keys"; do
-    if [ -f "$cand" ]; then
-        SSH_KEYS_FILE="$cand"
-        break
-    fi
-done
+if [ -f "$SCRIPT_DIR/ssh_keys" ]; then
+    SSH_KEYS_FILE="$SCRIPT_DIR/ssh_keys"
+elif [ -f "$APP_DIR/ssh_keys" ]; then
+    SSH_KEYS_FILE="$APP_DIR/ssh_keys"
+fi
 
 if [ "$(id -u)" -ne 0 ]; then
     echo "ERROR: run as root: sudo bash SetupTrinityUser.sh"
@@ -269,7 +269,7 @@ def main() -> int:
         return 1
 
     if not ok:
-        print(json.dumps({"ok": False, "error": "verify/join failed — not saved"}))
+        print(json.dumps({"ok": False, "error": "WiFi credentials failed — not saved"}))
         return 1
 
     print(json.dumps({"ok": True, "ssid": ssid}))
@@ -292,7 +292,7 @@ echo "  save-wifi → $TOOLS_DIR/save-wifi"
 
 # Verbose / config helper for Service Monitor
 SC_SRC=""
-for d in "$SCRIPT_DIR/tools" "$APP_DIR/tools"; do
+for d in "$SCRIPT_DIR/tools" "$APP_DIR/tools" "$SCRIPT_DIR"; do
     if [ -f "$d/service_config.py" ]; then
         SC_SRC="$d/service_config.py"
         break
@@ -388,21 +388,22 @@ def main() -> int:
         print("ERROR: must run as root (via sudo)", file=sys.stderr)
         return 2
 
-    if "--get-verbose" in sys.argv:
+    def _emit_get(flag: str) -> int:
         cfg = _load()
-        print(json.dumps({"ok": True, "verbose": bool(cfg.get("verbose"))}))
+        print(json.dumps({"ok": True, flag: bool(cfg.get(flag))}))
         return 0
 
-    if "--set-verbose" in sys.argv:
+    def _emit_set(flag: str) -> int:
+        opt = f"--set-{flag}"
         try:
-            idx = sys.argv.index("--set-verbose")
+            idx = sys.argv.index(opt)
             raw = sys.argv[idx + 1] if idx + 1 < len(sys.argv) else ""
             value = _parse_bool(raw)
         except (ValueError, IndexError) as e:
             print(json.dumps({"ok": False, "error": str(e)}))
             return 1
         cfg = _load()
-        cfg["verbose"] = value
+        cfg[flag] = value
         try:
             _save(cfg)
         except Exception as e:
@@ -415,15 +416,24 @@ def main() -> int:
             restart_ok, restart_msg = _restart()
         print(json.dumps({
             "ok": True,
-            "verbose": value,
+            flag: value,
             "restart_ok": restart_ok,
             "restart": restart_msg,
         }))
         return 0 if restart_ok else 1
 
+    if "--get-verbose" in sys.argv:
+        return _emit_get("verbose")
+    if "--set-verbose" in sys.argv:
+        return _emit_set("verbose")
+    if "--get-wifi" in sys.argv:
+        return _emit_get("wifi")
+    if "--set-wifi" in sys.argv:
+        return _emit_set("wifi")
+
     print(json.dumps({
         "ok": False,
-        "error": "usage: --get-verbose | --set-verbose on|off [--no-restart]",
+        "error": "usage: --get-verbose | --set-verbose on|off [--no-restart] | --get-wifi | --set-wifi on|off [--no-restart]",
     }))
     return 1
 
@@ -488,7 +498,7 @@ cat > "$SUDOERS" <<EOF
 Cmnd_Alias GEOFENCE_CTL = /bin/systemctl start ${SERVICE_NAME}, /bin/systemctl stop ${SERVICE_NAME}, /bin/systemctl restart ${SERVICE_NAME}, /bin/systemctl status ${SERVICE_NAME}
 Cmnd_Alias GEOFENCE_WIFI = ${TOOLS_DIR}/save-wifi
 # Read verbose / force OFF without password; turning ON requires admin auth via pkexec
-Cmnd_Alias GEOFENCE_CFG_GET = ${TOOLS_DIR}/service-config --get-verbose
+Cmnd_Alias GEOFENCE_CFG_GET = ${TOOLS_DIR}/service-config --get-verbose, ${TOOLS_DIR}/service-config --get-wifi
 Cmnd_Alias GEOFENCE_CFG_OFF = ${TOOLS_DIR}/service-config --set-verbose off, ${TOOLS_DIR}/service-config --set-verbose off --no-restart
 ${CUSTOMER_USER} ALL=(root) NOPASSWD: GEOFENCE_CTL, GEOFENCE_WIFI, GEOFENCE_CFG_GET, GEOFENCE_CFG_OFF
 EOF

@@ -44,6 +44,8 @@ MQTT_SETTING_MQTT_PW = MqttCredentials.MQTT_PAYLOAD_PW
 
 #MQTT Commands
 MQTT_CMD_DISCOVERY = "#DISCOVER"
+MQTT_CMD_PAIR_SCAN = "#PAIR_SCAN"  # Android → base: list BLE advertising / pairing IoTs
+MQTT_CMD_PAIR_RESULT = "#PAIR_RESULT"
 MQTT_CMD_FOUND_MONITOR = "#FOUND_MONITOR"
 MQTT_CMD_CALIBRATE = "#CALIBRATE"
 MQTT_CMD_SYNC_SETTINGS = "#SYNC_SETTINGS"
@@ -51,6 +53,7 @@ MQTT_CMD_CONNECT_MONITOR = "#CONNECT_MONITOR"
 MQTT_CMD_CONNECT_BASE = "#CONNECT_BASE"
 MQTT_CMD_DISCONNECT_MONITOR = "#DISCONNECT_MONITOR"
 MQTT_CMD_UNPAIR_MONITOR = "#UNPAIR_MONITOR"  # Android → base: remove IoT from paired list
+MQTT_CMD_UNPAIR_ALL = "#UNPAIR_ALL"  # Android → base: clear entire paired IoT list
 MQTT_CMD_PING = "#PING"
 MQTT_CMD_FIND = "#FIND"
 MQTT_CMD_SEND_WIFI = "#SEND_WIFI"  # Android → base: force BLE WiFi/MQTT creds to IoT
@@ -71,6 +74,9 @@ SYNC_REQUESTED_FROM_DEVICE_ID = ""
 SYNC_REQUESTED_FROM_IOT_TYPE = ""
 
 showedReconnectMsg = False
+# Unpaired IoT may keep PINGing; do not SHOESH/log on every packet.
+_unpaired_ping_last: dict = {}
+_UNPAIRED_PING_COOLDOWN_S = 60.0
 #Debug
 
 
@@ -298,9 +304,45 @@ class MqttServer:
                     except Full:
                         self.queue.get_nowait()
                         self.queue.put_nowait(jsondata)
+
+                # Pair Scan — base BLE-scans advertising / Pairing IoTs, replies to app
+                if(command == MQTT_CMD_PAIR_SCAN):
+                    try:
+                        self.queue.put_nowait(jsondata)
+                    except Full:
+                        self.queue.get_nowait()
+                        self.queue.put_nowait(jsondata)
+                    self.printDebug(
+                        f"PAIR_SCAN queued from={from_id!r}",
+                        cfg.PRINT_DEBUG_GENERAL,
+                    )
             
-                # Found Monitor
+                # Found Monitor — Scan created Firestore doc; allow MQTT until listener updates.
+                # Also queue main loop to finish pair over BLE (wificred + pair:ok).
                 if(command == MQTT_CMD_FOUND_MONITOR):
+                    token = (to_id or "").strip()
+                    ble_addr = ""
+                    if isinstance(payload, dict):
+                        token = token or str(
+                            payload.get("monitorId") or payload.get("iotName") or ""
+                        ).strip()
+                        ble_addr = str(payload.get("bleAddress") or "").strip()
+                    if token or ble_addr:
+                        try:
+                            import GeoFenceClient as gfc
+                            gfc.add_paired_iot(ble_name=token, ble_address=ble_addr)
+                            # Accept MQTT from this IoT until Firestore snapshot catches up
+                            if token:
+                                cfg.mark_iot_mqtt_pending(token)
+                            if ble_addr:
+                                cfg.mark_iot_mqtt_pending(ble_addr)
+                            print(
+                                f"FOUND_MONITOR pair allow: name={token!r} addr={ble_addr!r}",
+                                flush=True,
+                            )
+                        except Exception as e:
+                            print(f"FOUND_MONITOR pair allow failed: {e}", flush=True)
+
                     response_topic = f"{MQTT_TOPIC_TO_IOT}/{to_id}"
 
                     out_payload = payload if isinstance(payload, dict) else {}
@@ -317,6 +359,19 @@ class MqttServer:
         
                     client.publish(response_topic, json.dumps(txPayload))
                     self.printDebug(f"MQTT TX: {txPayload}", cfg.PRINT_MQTT_COMMS)
+
+                    # Main loop: BLE connect + wificred + pair:ok (app Scan path)
+                    try:
+                        self.queue.put_nowait(jsondata)
+                    except Full:
+                        try:
+                            self.queue.get_nowait()
+                        except Exception:
+                            pass
+                        try:
+                            self.queue.put_nowait(jsondata)
+                        except Full:
+                            pass
                     
                 # Request Settings
                 if(command == MQTT_CMD_SETTINGS):
@@ -438,8 +493,28 @@ class MqttServer:
 
                 # Unpair Monitor — remove from base paired list + tell IoT
                 if(command == MQTT_CMD_UNPAIR_MONITOR):
+                    token = (to_id or "").strip()
+                    if isinstance(payload, dict):
+                        token = token or str(
+                            payload.get("monitorId")
+                            or payload.get("monDocId")
+                            or ""
+                        ).strip()
+                    unpair_addr = ""
+                    unpair_removed = False
+                    try:
+                        import GeoFenceClient as gfc
+                        unpair_addr = gfc.find_paired_iot_address(
+                            ble_name=token, ble_address=token
+                        )
+                        unpair_removed = gfc.remove_paired_iot_by_any_id(token)
+                    except Exception as e:
+                        print(f"UNPAIR_MONITOR list update failed: {e}", flush=True)
+                    jsondata["_unpair_name"] = token
+                    jsondata["_unpair_addr"] = unpair_addr
                     print(
-                        f"UNPAIR_MONITOR from app: to={to_id!r} from={from_id!r}",
+                        f"UNPAIR_MONITOR from app: to={token!r} from={from_id!r} "
+                        f"removed={unpair_removed} addr={unpair_addr!r}",
                         flush=True,
                     )
                     try:
@@ -449,12 +524,12 @@ class MqttServer:
                         self.queue.put_nowait(jsondata)
 
                     # Forward to IoT so it stops MQTT until re-paired
-                    if to_id:
-                        iot_topic = f"{MQTT_TOPIC_TO_IOT}/{to_id}"
+                    if token:
+                        iot_topic = f"{MQTT_TOPIC_TO_IOT}/{token}"
                         out_payload = payload if isinstance(payload, dict) else {}
                         unpair_payload = {
                             MQTT_SETTING_FROM_DEVICE_ID: from_id,
-                            MQTT_SETTING_TO_DEVICE_ID: to_id,
+                            MQTT_SETTING_TO_DEVICE_ID: token,
                             MQTT_SETTING_TOPIC: iot_topic,
                             MQTT_SETTING_PAYLOAD: out_payload,
                             MQTT_SETTING_CMD: MQTT_CMD_UNPAIR_MONITOR,
@@ -470,9 +545,60 @@ class MqttServer:
                         MQTT_SETTING_TOPIC: response_topic,
                         MQTT_SETTING_PAYLOAD: {
                             "status": "unpaired",
-                            "to": to_id or "",
+                            "to": token or "",
                         },
                         MQTT_SETTING_CMD: MQTT_CMD_UNPAIR_MONITOR,
+                    }
+                    client.publish(response_topic, json.dumps(txPayload))
+                    self.printDebug(f"MQTT TX: {txPayload}", cfg.PRINT_MQTT_COMMS)
+
+                # Unpair All — MQTT/BLE notify every Firestore IoT (app deletes cloud docs)
+                if(command == MQTT_CMD_UNPAIR_ALL):
+                    removed_entries = []
+                    try:
+                        import GeoFenceClient as gfc
+                        removed_entries = gfc.firestore_iot_unpair_targets()
+                    except Exception as e:
+                        print(f"UNPAIR_ALL list update failed: {e}", flush=True)
+                    names = [
+                        (e.get("ble_name") or "").strip()
+                        for e in removed_entries
+                        if (e.get("ble_name") or "").strip()
+                    ]
+                    jsondata["_unpaired_entries"] = removed_entries
+                    print(
+                        f"UNPAIR_ALL from app: from={from_id!r} count={len(removed_entries)}",
+                        flush=True,
+                    )
+                    try:
+                        self.queue.put_nowait(jsondata)
+                    except Full:
+                        self.queue.get_nowait()
+                        self.queue.put_nowait(jsondata)
+
+                    out_payload = payload if isinstance(payload, dict) else {}
+                    for name in names:
+                        iot_topic = f"{MQTT_TOPIC_TO_IOT}/{name}"
+                        unpair_payload = {
+                            MQTT_SETTING_FROM_DEVICE_ID: from_id,
+                            MQTT_SETTING_TO_DEVICE_ID: name,
+                            MQTT_SETTING_TOPIC: iot_topic,
+                            MQTT_SETTING_PAYLOAD: out_payload,
+                            MQTT_SETTING_CMD: MQTT_CMD_UNPAIR_MONITOR,
+                        }
+                        client.publish(iot_topic, json.dumps(unpair_payload))
+                        self.printDebug(f"MQTT TX: {unpair_payload}", cfg.PRINT_MQTT_COMMS)
+
+                    response_topic = f"{MQTT_TOPIC_TO_ANDROID}/{from_id}"
+                    txPayload = {
+                        MQTT_SETTING_FROM_DEVICE_ID: myId,
+                        MQTT_SETTING_TO_DEVICE_ID: from_id,
+                        MQTT_SETTING_TOPIC: response_topic,
+                        MQTT_SETTING_PAYLOAD: {
+                            "status": "unpaired_all",
+                            "count": len(names),
+                        },
+                        MQTT_SETTING_CMD: MQTT_CMD_UNPAIR_ALL,
                     }
                     client.publish(response_topic, json.dumps(txPayload))
                     self.printDebug(f"MQTT TX: {txPayload}", cfg.PRINT_MQTT_COMMS)
@@ -600,16 +726,8 @@ class MqttServer:
                     self.printDebug(f"MQTT TX: {txPayload}", cfg.PRINT_MQTT_COMMS)
 
                 # FROM HERE ONLY PAIRED DEVICES CAN RESPOND
+                # Paired = Firestore monitors, or BLE pair-allow window during scan.
                 if not cfg.is_iot_paired(ble_address="", ble_name=from_id):
-                    self.printDebug(
-                        f"IGNORE - IoT {from_id!r} not paired "
-                        f"(cmd={command}, topic={msg.topic})",
-                        cfg.PRINT_DEBUG_GENERAL,
-                    )
-                    
-                    # Unpaired IoT PINGing this base → tell it via BLE to stop MQTT
-                    # Skip during Android pair window — SHOESH mid-pair breaks re-pair.
-                    # Tolerate older Settings.py that lacks is_pair_mode_active().
                     pair_fn = getattr(cfg, "is_pair_mode_active", None)
                     if callable(pair_fn):
                         pair_active = bool(pair_fn())
@@ -617,7 +735,35 @@ class MqttServer:
                         pair_active = time.monotonic() < float(
                             getattr(cfg, "pair_mode_until", 0) or 0
                         )
+                    keys_n = 0
+                    try:
+                        keys_n = int(cfg.firestore_iot_key_count())
+                    except Exception:
+                        keys_n = -1
+                    # Empty key set usually means CONNECT_BASE never loaded this
+                    # user's monitors — do NOT SHOESH/UNPAIR (false negative).
+                    firestore_empty = keys_n == 0
                     if command == MQTT_CMD_PING and not pair_active:
+                        now = time.monotonic()
+                        last = float(_unpaired_ping_last.get(from_id, 0) or 0)
+                        if now - last < _UNPAIRED_PING_COOLDOWN_S:
+                            return
+                        _unpaired_ping_last[from_id] = now
+                        if firestore_empty:
+                            self.printDebug(
+                                f"IGNORE - IoT {from_id!r} not paired "
+                                f"(cmd={command}) — Firestore list empty on base "
+                                f"(CONNECT_BASE / UID?). Skip SHOESH/UNPAIR.",
+                                True,
+                            )
+                            return
+                        self.printDebug(
+                            f"IGNORE - IoT {from_id!r} not paired "
+                            f"(cmd={command}, firestore_keys={keys_n}) "
+                            f"— one SHOESH/unpair this minute",
+                            True,
+                        )
+                        # BLE SHOESH when a GATT link exists (out-of-WiFi unpair).
                         try:
                             self.queue.put_nowait({
                                 MQTT_SETTING_FROM_DEVICE_ID: from_id,
@@ -635,15 +781,29 @@ class MqttServer:
                                 })
                             except Full:
                                 pass
+                        # MQTT unpair so the wheel clears flash even if BLE is down
+                        if from_id:
+                            iot_topic = f"{MQTT_TOPIC_TO_IOT}/{from_id}"
+                            unpair_payload = {
+                                MQTT_SETTING_FROM_DEVICE_ID: myId,
+                                MQTT_SETTING_TO_DEVICE_ID: from_id,
+                                MQTT_SETTING_TOPIC: iot_topic,
+                                MQTT_SETTING_PAYLOAD: {},
+                                MQTT_SETTING_CMD: MQTT_CMD_UNPAIR_MONITOR,
+                            }
+                            client.publish(iot_topic, json.dumps(unpair_payload))
+                            self.printDebug(
+                                f"MQTT TX: {unpair_payload}",
+                                cfg.PRINT_MQTT_COMMS,
+                            )
+                    elif command != MQTT_CMD_PING:
+                        self.printDebug(
+                            f"IGNORE - IoT {from_id!r} not paired "
+                            f"(cmd={command}, topic={msg.topic}, "
+                            f"firestore_keys={keys_n})",
+                            True,
+                        )
                     return
-
-                # Rx Device ID — private FROM topic already covered by mqtt/from/iot/#
-                # (overlapping exact+wildcard delivers the same publish twice).
-                if(command == MQTT_CMD_DEVICE_ID):
-                    self.printDebug(
-                        f"DEVICE_ID from {from_id!r} (wildcard sub already active)",
-                        cfg.PRINT_DEBUG_MQTT,
-                    )
 
                 # IOT Settings 
                 if(command == MQTT_CMD_SETTINGS):
@@ -676,6 +836,21 @@ class MqttServer:
         
                     client.publish(response_topic, json.dumps(txPayload))
                     self.printDebug(f"MQTT TX: {txPayload}", cfg.PRINT_MQTT_COMMS)
+
+                     # This could be the end of a PAIRING process
+                     # Inform Android PAIR is done
+                     # Pass msg to Client Queue to be processed in main loop
+                    try:
+                        self.queue.put_nowait(jsondata)
+                    except Full:
+                        try:
+                            self.queue.get_nowait()
+                        except Exception:
+                            pass
+                        try:
+                            self.queue.put_nowait(jsondata)
+                        except Full:
+                            pass
      
                 # Live Monitor Data
                 if(command == MQTT_CMD_LIVE_MONITOR_DATA):                 

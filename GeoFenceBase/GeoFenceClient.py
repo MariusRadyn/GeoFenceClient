@@ -78,6 +78,9 @@ CONNECT_ADR = "address"
 CONNECT_NAME =  "name"
 CONNECT_STATUS =  "connected"
 CONNECT_TIME =  "last_seen"
+_pair_busy = False
+_pair_from_device_id = ""
+_pair_to_device_id = ""
 
 # Commands
 CMD_SHARED_WIFI_CREDENTIALS = "wificred" # Format: wificred:ssid>password>ipAdress>mqttUser>mqttPw
@@ -152,10 +155,21 @@ FIRE_MONITOR_NAME = "name"
 FIRE_MONITOR_IMAGE_URL = "imageURL"
 FIRE_MONITOR_IMAGE_FILENAME = "imageFilename"
 FIRE_MONITOR_ID = "monitorId"
+FIRE_MONITOR_BT_NAME = "bluetoothDeviceName"
+FIRE_MONITOR_BT_MAC = "bluetoothMAC"
 FIRE_MONITOR_MARKED_FOR_DELETE = "markedToDelete"
 
 _shoesh_last_sent: dict = {}  # ble_name -> monotonic time
-_SHOESH_COOLDOWN_S = 10
+_SHOESH_COOLDOWN_S = 60
+# Last BLE pair-state per IoT (PAIRING / WIFI_OK / IDLE) — log only on change
+_ble_last_state: dict = {}
+# Serialize BlueZ scan/connect (bt_discover + #DISCOVER race → "not connected")
+_ble_adapter_lock: asyncio.Lock | None = None
+_ble_discover_paused = False  # True while #DISCOVER owns the adapter
+_BT_CONNECT_RETRIES = 3
+_BT_CONNECT_TIMEOUT_S = 20.0
+_BT_CONNECT_GAP_S = 1.5
+
 
 # Coalesce rapid operatorsVer bumps (Firestore+fire_apply) into one NEW_DATA.
 _NEW_DATA_DEBOUNCE_S = 1.5
@@ -180,6 +194,8 @@ class MONITOR_DATA:
     mon_: str = ""
     mon_type: str = ""
     base_station_doc_id: str = ""
+    bt_name: str = ""
+    bt_mac: str = ""
 
 MONITOR_DATA_LIST: List[MONITOR_DATA] = []
 # baseStationDocId -> monitors for that base ("" = legacy users/{uid}/monitors)
@@ -189,7 +205,8 @@ _bases_listener_ref = None
 _legacy_monitors_listener_ref = None
 
 cred = credentials.Certificate(os.path.expanduser("~/Secure/ServiceAccountKey.json"))
-firebase_admin.initialize_app(cred)
+if not firebase_admin._apps:
+    firebase_admin.initialize_app(cred)
 dbFire = firestore.client()
 operators_version = None
 operators_version_doc_ref = None
@@ -198,6 +215,7 @@ operators_version_file = os.path.expanduser("~/Secure/operator_version.bin")
 operators_data_file = os.path.expanduser("~/Secure/operators.bin")
 uid_data_file = os.path.expanduser("~/Secure/uid.bin")
 iot_offline_file = os.path.expanduser("~/Secure/iot_offline_queue.bin")
+_iot_list_ready = False;
 
 monitors_listener_uid = None
 monitors_doc_ref = None
@@ -208,42 +226,10 @@ FIRESTORE_WRITE_TIMEOUT = 15  # seconds, per attempt
 FIRESTORE_RETRY_BACKOFF = (1, 3, 9)  # delays between attempts; len = retries after first try
 FIRESTORE_OFFLINE_QUEUE_MAX = 5000  # cap so disk doesn't grow forever
 
-def _mark_new_operator_data_available(reason: str = "") -> None:
-    """Set NEW_DATA flag; coalesce bursts so wheels are not pushed twice."""
-    global new_operator_data_available, _new_operator_data_since
-    now = time.monotonic()
-    if not new_operator_data_available:
-        _new_operator_data_since = now
-    new_operator_data_available = True
-    if reason:
-        printDebug(f"Operators NEW_DATA armed ({reason})", cfg.PRINT_DEBUG_OPERATOR)
-
-
-def _should_push_operators_to_device(device_id: str, ver) -> bool:
-    """False if we already pushed this operatorsVer to this IoT recently."""
-    did = (device_id or "").strip()
-    ver_s = str(ver).strip() if ver is not None else ""
-    if not did or not ver_s:
-        return True
-    now = time.monotonic()
-    if _ops_last_pushed.get(did) == ver_s:
-        last_at = float(_ops_last_pushed_at.get(did) or 0.0)
-        if now - last_at < _OPS_PUSH_DEDUP_S:
-            printDebug(
-                f"Skip duplicate #OPERATORS to {did!r} ver={ver_s}",
-                cfg.PRINT_DEBUG_OPERATOR,
-            )
-            return False
-    return True
-
-
-def _record_operators_pushed(device_id: str, ver) -> None:
-    did = (device_id or "").strip()
-    ver_s = str(ver).strip() if ver is not None else ""
-    if not did or not ver_s:
-        return
-    _ops_last_pushed[did] = ver_s
-    _ops_last_pushed_at[did] = time.monotonic()
+# fire_sync_operator_list results
+SYNC_OPS_EQUAL = "equal"   # versions match — nothing to do
+SYNC_OPS_PUSH = "push"     # cloud newer — send operators to IoT
+SYNC_OPS_PULL = "pull"     # IoT newer (e.g. BLE sync) — request operators from IoT
 
 
 # Listeners
@@ -306,90 +292,6 @@ def start_operators_version_listener(uid):
 def on_snapshot_monitors(doc_snapshot, changes, read_time):
     """Legacy listener for users/{uid}/monitors (pre baseStations nesting)."""
     _ingest_monitor_snapshot(doc_snapshot, base_station_doc_id="")
-
-def _rebuild_monitor_list():
-    global MONITOR_DATA_LIST
-    rebuilt = []
-    for mons in _monitors_by_base.values():
-        rebuilt.extend(mons)
-
-    # Signature so we only log when the set of monitors actually changes
-    # (Firestore on_snapshot also fires on metadata / unrelated field writes).
-    new_sig = tuple(
-        sorted(
-            (
-                m.base_station_doc_id or "",
-                m.mon_doc_id or "",
-                m.mon_device_id or "",
-                m.mon_name or "",
-            )
-            for m in rebuilt
-        )
-    )
-    old_sig = tuple(
-        sorted(
-            (
-                m.base_station_doc_id or "",
-                m.mon_doc_id or "",
-                m.mon_device_id or "",
-                m.mon_name or "",
-            )
-            for m in (MONITOR_DATA_LIST or [])
-        )
-    )
-    changed = new_sig != old_sig
-    MONITOR_DATA_LIST = rebuilt
-    printDebug(f"\nIoT(s) Data: {MONITOR_DATA_LIST}\n", cfg.PRINT_DEBUG_MONITOR)
-    if changed:
-        if rebuilt:
-            printDebug(f"IoT(s) loaded from Firestore: {len(rebuilt)}", True)
-            mon_ids = [m.mon_device_id for m in rebuilt if m.mon_device_id]
-            if mon_ids:
-                printDebug("\n".join(f"   {n}" for n in mon_ids), True)
-        else:
-            printDebug("IoT(s) loaded from Firestore: 0", cfg.PRINT_DEBUG_MONITOR)
-        _warn_paired_firestore_iot_mismatch()
-    else:
-        printDebug(
-            f"IoT(s) snapshot unchanged ({len(rebuilt)}) — skip log",
-            cfg.PRINT_DEBUG_MONITOR,
-        )
-
-
-def _paired_iot_names() -> set[str]:
-    with cfg._paired_iots_lock:
-        return {
-            (e.get("ble_name") or "").strip()
-            for e in (cfg.PAIRED_IOTS or [])
-            if (e.get("ble_name") or "").strip()
-        }
-
-
-def _firestore_iot_ids() -> set[str]:
-    return {
-        (m.mon_device_id or "").strip()
-        for m in (MONITOR_DATA_LIST or [])
-        if (m.mon_device_id or "").strip()
-    }
-
-
-def _warn_paired_firestore_iot_mismatch() -> None:
-    """Warn in red (JournalGui MISMATCH) when local paired list ≠ Firestore monitors."""
-    paired = _paired_iot_names()
-    fire = _firestore_iot_ids()
-    if paired == fire:
-        return
-    only_paired = sorted(paired - fire)
-    only_fire = sorted(fire - paired)
-    printDebug("IoT list MISMATCH: paired vs Firestore", True)
-    if only_paired:
-        printDebug("\n".join(f"   MISMATCH paired only: {n}" for n in only_paired), True)
-    if only_fire:
-        printDebug(
-            "\n".join(f"   MISMATCH Firestore only: {n}" for n in only_fire),
-            True,
-        )
-
 def _ingest_monitor_snapshot(doc_snapshot, base_station_doc_id: str):
     """Parse a monitors collection snapshot into cache for one base (or legacy)."""
     global _monitors_by_base
@@ -410,6 +312,8 @@ def _ingest_monitor_snapshot(doc_snapshot, base_station_doc_id: str):
         mon_image_url = data.get(FIRE_MONITOR_IMAGE_URL)
         mon_image_filename = data.get(FIRE_MONITOR_IMAGE_FILENAME)
         mon_type = data.get(FIRE_SETTING_MON_TYPE)
+        mon_bt_name = data.get(FIRE_MONITOR_BT_NAME) or ""
+        mon_bt_mac = data.get(FIRE_MONITOR_BT_MAC) or ""
 
         if data.get(FIRE_MONITOR_MARKED_FOR_DELETE) is True:
             to_delete.append((mon_id, mon_device_id, mon_name, base_station_doc_id))
@@ -428,6 +332,8 @@ def _ingest_monitor_snapshot(doc_snapshot, base_station_doc_id: str):
                 image_filename=mon_image_filename or "",
                 mon_type=mon_type or "",
                 base_station_doc_id=base_station_doc_id or "",
+                bt_name=str(mon_bt_name or ""),
+                bt_mac=str(mon_bt_mac or ""),
             )
         )
 
@@ -441,12 +347,10 @@ def _ingest_monitor_snapshot(doc_snapshot, base_station_doc_id: str):
             mon_name,
             base_station_doc_id=base_id,
         )
-
 def _make_base_monitors_handler(base_id: str):
     def handler(doc_snapshot, changes, read_time):
         _ingest_monitor_snapshot(doc_snapshot, base_station_doc_id=base_id)
     return handler
-
 def on_snapshot_base_stations(doc_snapshot, changes, read_time):
     """Keep a monitors listener attached for each baseStations/{baseId}."""
     global _base_monitor_listeners
@@ -496,7 +400,6 @@ def on_snapshot_base_stations(doc_snapshot, changes, read_time):
             )
 
     _rebuild_monitor_list()
-
 def start_monitors_listener(uid):
     """Listen to baseStations/*/monitors (+ legacy users/*/monitors)."""
     global MONITOR_DATA_LIST, monitors_doc_ref, monitors_listener_uid
@@ -600,9 +503,8 @@ def _delete_marked_monitor(
         printDebug("ERROR: cannot delete monitor — no monitors listener uid", cfg.PRINT_DEBUG_ERROR)
         return
 
-    remove_paired_iot(ble_name=mon_device_id or mon_name)
     printDebug(
-        f"Removed from paired list: device_id={mon_device_id!r} name={mon_name!r}",
+        f"Removing Firestore monitor: device_id={mon_device_id!r} name={mon_name!r}",
         cfg.PRINT_DEBUG_MONITOR,
     )
 
@@ -630,8 +532,6 @@ def get_monitor_data_by_device_id(iot_device_id: str) -> Optional[MONITOR_DATA]:
         if mon.mon_device_id == device_id:
             return mon
     return None
-
-
 def get_monitor_data_by_name(iot_name: str) -> Optional[MONITOR_DATA]:
     """Return the monitor whose mon_name matches (e.g. BLE / MQTT from id)."""
     name = (iot_name or "").strip()
@@ -641,8 +541,6 @@ def get_monitor_data_by_name(iot_name: str) -> Optional[MONITOR_DATA]:
         if (mon.mon_name or "").strip() == name:
             return mon
     return None
-
-
 def resolve_monitor(payload_monitor_id: str = "", mqtt_from_id: str = "") -> Optional[MONITOR_DATA]:
     """Find monitor by payload monitorId, then MQTT from id (device id or name)."""
     for key in (payload_monitor_id, mqtt_from_id):
@@ -655,6 +553,9 @@ def resolve_monitor(payload_monitor_id: str = "", mqtt_from_id: str = "") -> Opt
         mon = get_monitor_data_by_name(key)
         if mon:
             return mon
+        for m in MONITOR_DATA_LIST:
+            if (m.mon_doc_id or "").strip() == key:
+                return m
     return None
 def _normalize_ssid(ssid: str | None) -> str:
     """Normalize SSID for reliable comparison (escapes, invisible chars, BOM)."""
@@ -687,8 +588,6 @@ def _normalize_ssid(ssid: str | None) -> str:
     s = s.replace("\\:", ":").replace("\\,", ",").replace("\\\\", "\\")
     # Collapse only edge whitespace again after unescape
     return s.strip()
-
-
 def _ssid_debug(ssid: str | None) -> str:
     """Human + repr so hidden chars are visible in logs."""
     n = _normalize_ssid(ssid)
@@ -696,8 +595,6 @@ def _ssid_debug(ssid: str | None) -> str:
     if raw == n:
         return f"{n!r}"
     return f"normalized={n!r} raw={raw!r}"
-
-
 def get_connected_wifi_ssid(ifname: str = INTERFACE_WIFI) -> str | None:
     """
     Return the single SSID the Pi is currently associated with, or None.
@@ -867,8 +764,6 @@ def get_connected_wifi_ssid(ifname: str = INTERFACE_WIFI) -> str | None:
                         return ssid
 
     return None
-
-
 def checkWifiConnection(quiet: bool = False):
     ssid = get_connected_wifi_ssid(INTERFACE_WIFI)
     if ssid:
@@ -878,8 +773,6 @@ def checkWifiConnection(quiet: bool = False):
     if not quiet:
         printDebug("No WIFI Connection", cfg.PRINT_DEBUG_WIFI)
     return None
-
-
 def wifi_ssids_match(saved: str | None, connected: str | None) -> bool:
     """True if both SSIDs are present and equal after normalization."""
     a = _normalize_ssid(saved)
@@ -893,8 +786,6 @@ def wifi_ssids_match(saved: str | None, connected: str | None) -> bool:
     if a.casefold() == b.casefold():
         return True
     return False
-
-
 def wifi_link_ok() -> bool:
     """True if wlan0 has the saved SSID (when known) and a non-zero IPv4 address."""
     ssid = checkWifiConnection(quiet=True)
@@ -904,8 +795,6 @@ def wifi_link_ok() -> bool:
     if WIFI_SSID and not wifi_ssids_match(WIFI_SSID, ssid):
         return False
     return True
-
-
 async def check_wifi_creds() -> bool:
     """
     Idle WiFi watchdog: if link is down or SSID mismatches saved creds,
@@ -1008,8 +897,149 @@ async def check_wifi_creds() -> bool:
     #     printDebug(f"WiFi reconnect: fire_sync_ip_address failed: {e}", cfg.PRINT_DEBUG_ERROR)
     # _wifi_was_down = False
     return True
-
-
+def _load_paired_iots():
+    """Paired IoTs come from Firestore. Drop any leftover on-disk list."""
+    printDebug("Paired IoT(s): using Firestore (no local list)", True)
+    try:
+        if os.path.exists(cfg.paired_iots_file):
+            os.remove(cfg.paired_iots_file)
+            printDebug(f"Removed leftover {cfg.paired_iots_file}", True)
+    except Exception as e:
+        printDebug(f"Could not remove leftover paired list: {e}", cfg.PRINT_DEBUG_ERROR)
+def enter_pair_mode(seconds: int = cfg.PAIR_MODE_SECONDS):
+    """Allow provisioning unknown BLE iOTs until deadline (Android started discover)."""
+    cfg.pair_mode_until = time.monotonic() + max(1, int(seconds))
+    printDebug(f"Pair mode ON (all unknown iOT) for {seconds}s", cfg.PRINT_DEBUG_MONITOR)
+def is_pair_mode_active() -> bool:
+    return time.monotonic() < cfg.pair_mode_until
+def allow_iot_pair_for_ble(device_id: str = "", ble_name: str = "", seconds: int = cfg.PAIR_MODE_SECONDS):
+    """IoT announced pair mode — allow BLE WiFi creds for that device only."""
+    keys = []
+    if device_id:
+        keys.append(device_id)
+    if ble_name:
+        keys.append(ble_name)
+    if not keys:
+        return False
+    for key in keys:
+        cfg.allow_iot_pair(key, seconds)
+    printDebug(
+        f"IoT pair allowed for BLE creds: device_id={device_id!r} ble_name={ble_name!r} ({seconds}s)",
+        cfg.PRINT_DEBUG_MONITOR,
+    )
+    return True
+def add_paired_iot(ble_address: str = "", ble_name: str = "") -> bool:
+    """
+    No local paired file. Firestore is source of truth.
+    During scan/BLE this only opens the short pair-allow window until
+    the monitor document appears in Firestore.
+    """
+    addr = (ble_address or "").strip()
+    name = (ble_name or "").strip()
+    if not addr and not name:
+        return False
+    if cfg.is_iot_paired(ble_address=addr, ble_name=name):
+        return True
+    if addr:
+        cfg.allow_iot_pair(addr, cfg.PAIR_MODE_SECONDS)
+    if name:
+        cfg.allow_iot_pair(name, cfg.PAIR_MODE_SECONDS)
+    printDebug(
+        f"Pair allow until Firestore: name={name!r} addr={addr!r}",
+        cfg.PRINT_DEBUG_MONITOR,
+    )
+    return True
+def _norm_iot_id(value: str = "") -> str:
+    return (value or "").replace("\x00", "").strip().upper()
+def _mac_alnum(value: str = "") -> str:
+    return "".join(c for c in _norm_iot_id(value) if c.isalnum())
+def find_paired_iot_address(ble_name: str = "", ble_address: str = "") -> str:
+    """BLE MAC from currently connected devices (no local paired file)."""
+    want_n = _norm_iot_id(ble_name)
+    want_a = _norm_iot_id(ble_address)
+    if not want_n and not want_a:
+        return ""
+    for entry in list(lstBtConnectedDevices):
+        en = _norm_iot_id(entry.get(CONNECT_NAME) or "")
+        ea = (entry.get(CONNECT_ADR) or "").strip()
+        ea_n = _norm_iot_id(ea)
+        if want_n and en == want_n:
+            return ea
+        if want_a and (ea_n == want_a or _mac_alnum(ea_n) == _mac_alnum(want_a)):
+            return ea
+    for addr in list(BT_CLIENTS.keys()):
+        if want_a and (_norm_iot_id(addr) == want_a or _mac_alnum(addr) == _mac_alnum(want_a)):
+            return addr
+    return ""
+def remove_paired_iot(ble_address: str = "", ble_name: str = "") -> bool:
+    """Unpair is Firestore (app delete / markedToDelete). Clear BLE pair-allow only."""
+    cfg.clear_iot_pair(ble_address=ble_address, ble_name=ble_name)
+    return True
+def remove_paired_iot_by_any_id(token: str = "") -> bool:
+    token = (token or "").replace("\x00", "").strip()
+    if not token:
+        return False
+    cfg.clear_iot_pair(device_key=token, ble_name=token, ble_address=token)
+    cfg.clear_iot_mqtt_pending(device_key=token, ble_name=token, ble_address=token)
+    mon = resolve_monitor(token, token)
+    if mon:
+        cfg.clear_iot_pair(
+            ble_name=mon.mon_device_id or mon.mon_name,
+            ble_address=token,
+        )
+    return True
+def clear_all_paired_iots() -> list:
+    """Return Firestore IoTs to notify; pairing membership is the cloud list."""
+    removed = firestore_iot_unpair_targets()
+    printDebug(f"Unpair-all targets from Firestore: {len(removed)}", True)
+    return removed
+def should_send_ble_credentials(device) -> bool:
+    """
+    Send WiFi/MQTT creds over BLE only when IoT sent PAIRING
+    (iot_pair_allowed). Do not re-send just because the device is
+    already paired — that floods BT and breaks MQTT during connect.
+    """
+    addr = getattr(device, "address", "") or ""
+    name = getattr(device, "name", "") or ""
+    if cfg.is_iot_pair_allowed(ble_address=addr, ble_name=name):
+        return True
+    printDebug(
+        f"Skip BLE creds for {name} ({addr}): waiting for PAIRING",
+        cfg.PRINT_DEBUG_BT,
+    )
+    return False
+def _mark_new_operator_data_available(reason: str = "") -> None:
+    """Set NEW_DATA flag; coalesce bursts so wheels are not pushed twice."""
+    global new_operator_data_available, _new_operator_data_since
+    now = time.monotonic()
+    if not new_operator_data_available:
+        _new_operator_data_since = now
+    new_operator_data_available = True
+    if reason:
+        printDebug(f"Operators NEW_DATA armed ({reason})", cfg.PRINT_DEBUG_OPERATOR)
+def _should_push_operators_to_device(device_id: str, ver) -> bool:
+    """False if we already pushed this operatorsVer to this IoT recently."""
+    did = (device_id or "").strip()
+    ver_s = str(ver).strip() if ver is not None else ""
+    if not did or not ver_s:
+        return True
+    now = time.monotonic()
+    if _ops_last_pushed.get(did) == ver_s:
+        last_at = float(_ops_last_pushed_at.get(did) or 0.0)
+        if now - last_at < _OPS_PUSH_DEDUP_S:
+            printDebug(
+                f"Skip duplicate #OPERATORS to {did!r} ver={ver_s}",
+                cfg.PRINT_DEBUG_OPERATOR,
+            )
+            return False
+    return True
+def _record_operators_pushed(device_id: str, ver) -> None:
+    did = (device_id or "").strip()
+    ver_s = str(ver).strip() if ver is not None else ""
+    if not did or not ver_s:
+        return
+    _ops_last_pushed[did] = ver_s
+    _ops_last_pushed_at[did] = time.monotonic()
 def printDebug(msg, enabled):
     cfg.printDebug(msg, enabled)
 def get_local_ip_address(interface = INTERFACE_ETH):
@@ -1249,6 +1279,88 @@ def write_user_id_to_file(uid):
             printDebug(f"Saved User ID to file: {uid}",cfg.PRINT_DEBUG_GENERAL)
     except Exception as e:
         printDebug(f"ERROR: write_uid_to_file(), {e}",cfg.PRINT_DEBUG_ERROR)
+def _rebuild_monitor_list():
+    global MONITOR_DATA_LIST
+    global _iot_list_ready
+    rebuilt = []
+    for mons in _monitors_by_base.values():
+        rebuilt.extend(mons)
+
+    # Signature so we only log when the set of monitors actually changes
+    # (Firestore on_snapshot also fires on metadata / unrelated field writes).
+    new_sig = tuple(
+        sorted(
+            (
+                m.base_station_doc_id or "",
+                m.mon_doc_id or "",
+                m.mon_device_id or "",
+                m.mon_name or "",
+            )
+            for m in rebuilt
+        )
+    )
+    old_sig = tuple(
+        sorted(
+            (
+                m.base_station_doc_id or "",
+                m.mon_doc_id or "",
+                m.mon_device_id or "",
+                m.mon_name or "",
+            )
+            for m in (MONITOR_DATA_LIST or [])
+        )
+    )
+    changed = new_sig != old_sig
+    MONITOR_DATA_LIST = rebuilt
+    keys = []
+    for m in rebuilt:
+        keys.extend(
+            (
+                m.mon_device_id,
+                m.mon_name,
+                m.mon_doc_id,
+                getattr(m, "bt_name", "") or "",
+                getattr(m, "bt_mac", "") or "",
+            )
+        )
+    cfg.set_firestore_iot_keys(keys)
+    printDebug(f"\nIoT(s) Data: {MONITOR_DATA_LIST}\n", cfg.PRINT_DEBUG_MONITOR)
+    if changed:
+        if rebuilt:
+            printDebug(f"IoT(s) loaded from Firestore: {len(rebuilt)}", True)
+            mon_ids = [m.mon_device_id for m in rebuilt if m.mon_device_id]
+            if mon_ids:
+                printDebug("\n".join(f"   {n}" for n in mon_ids), True)
+        else:
+            printDebug("IoT(s) loaded from Firestore: 0", True)
+            _iot_list_ready = True
+    else:
+        printDebug(
+            f"IoT(s) snapshot unchanged ({len(rebuilt)}) — skip log",
+            cfg.PRINT_DEBUG_MONITOR,
+        )
+async def _send_pair_result_to_android(from_id, to_id, result):
+    try:
+        broker = globals().get("mqtt_broker")
+        client = getattr(broker, "client", None) if broker is not None else None
+        my_id = BT_NAME or getattr(broker, "client_id", "") or "base"
+        topic = (
+            f"{MqttService.MQTT_TOPIC_TO_ANDROID}/{from_id}"
+        )
+        tx = {
+            MqttService.MQTT_SETTING_FROM_DEVICE_ID: my_id,
+            MqttService.MQTT_SETTING_TO_DEVICE_ID: from_id,
+            MqttService.MQTT_SETTING_TOPIC: topic,
+            MqttService.MQTT_SETTING_PAYLOAD: {"result": result, "iotName" : to_id},
+            MqttService.MQTT_SETTING_CMD: MqttService.MQTT_CMD_PAIR_RESULT,
+        }
+        if client is not None:
+            client.publish(topic, json.dumps(tx))
+            printDebug(f"MQTT TX: {tx}", cfg.PRINT_MQTT_COMMS)
+        else:
+            printDebug("PAIR_RESULT: no MQTT client to publish reply", cfg.PRINT_DEBUG_ERROR)
+    except Exception as e:
+        printDebug(f"PAIR_RESULT publish failed: {e}", cfg.PRINT_DEBUG_ERROR)
 
 # firestore
 def fire_write_iot_data(payload, iot_device_id=None):
@@ -1456,51 +1568,14 @@ def fire_read_ip_adr(bt_name=""):
         printDebug(f"ERROR: fire_read_ip_adr(), reading from Firestore: {e}",cfg.PRINT_DEBUG_ERROR) 
 
     return "0.0.0.0"
-
-#  Operators 
-def read_local_operators_ver_from_file():
-    global operators_version_file
-    opVer = "0"
-    
-    if os.path.exists(operators_version_file):
-        try:
-            with open(operators_version_file, 'rb') as f:
-                opVer = pickle.load(f)
-    
-        except Exception as e:
-            printDebug(f"fire_read_operators_version(): {e}",cfg.PRINT_DEBUG_ERROR)
-    
-    return opVer
-def read_local_operators_from_file():
-    global operators_data_file
-    operators = []
-    if os.path.exists(operators_data_file):
-        try:
-            with open(operators_data_file, 'rb') as f:
-                operators = pickle.load(f)
-    
-        except Exception as e:
-            printDebug(f"read_local_operators_list(): {e}",cfg.PRINT_DEBUG_ERROR)
-            operators = []
-    
-    return operators
-
-def _operators_ver_int(v):
-    """Epoch-ms operatorsVer as int (string or number). Non-numeric → 0."""
-    if v is None:
-        return 0
-    if isinstance(v, bool):
-        return 0
-    if isinstance(v, (int, float)):
-        return int(v)
-    s = str(v).strip()
-    if not s:
-        return 0
-    try:
-        return int(s)
-    except Exception:
-        return 0
-
+def firestore_iot_unpair_targets() -> list:
+    """IoTs currently in Firestore — used to MQTT/BLE unpair."""
+    out = []
+    for m in list(MONITOR_DATA_LIST or []):
+        name = (m.mon_device_id or m.mon_name or "").strip()
+        if name:
+            out.append({"ble_name": name, "ble_address": ""})
+    return out
 def _normalize_access_level_for_fire(level):
     """Map IoT accessLevel strings to app Firestore values."""
     s = str(level or "").strip().lower()
@@ -1515,12 +1590,6 @@ def _normalize_access_level_for_fire(level):
     if raw in ("Supervisor", "Employee"):
         return raw
     return "Employee"
-
-# fire_sync_operator_list results
-SYNC_OPS_EQUAL = "equal"   # versions match — nothing to do
-SYNC_OPS_PUSH = "push"     # cloud newer — send operators to IoT
-SYNC_OPS_PULL = "pull"     # IoT newer (e.g. BLE sync) — request operators from IoT
-
 def fire_read_operators_version():
     try:
         uid = read_user_id_from_file()
@@ -1674,7 +1743,6 @@ def fire_apply_iot_operators(operators_list, iot_operators_version, from_device_
     except Exception as e:
         printDebug(f"ERROR: fire_apply_iot_operators: {e}", cfg.PRINT_DEBUG_ERROR)
         return False
-
 def fire_sync_operator_list(iot_operators_version = "0"):
     global operators_version_file
     global operators_data_file
@@ -1734,152 +1802,118 @@ def fire_sync_operator_list(iot_operators_version = "0"):
     except Exception as e:
         printDebug(f"ERROR: sync_operator_list: {e}",cfg.PRINT_DEBUG_ERROR)
         return SYNC_OPS_EQUAL
+def _firestore_iot_ids() -> set[str]:
+    return {
+        (m.mon_device_id or "").strip()
+        for m in (MONITOR_DATA_LIST or [])
+        if (m.mon_device_id or "").strip()
+    }
+def is_iot_in_firestore(ble_name: str = "") -> bool:
+    """True if the app already created a Firestore monitor for this device id."""
+    return cfg.is_iot_paired(ble_name=ble_name)
 
+#  Operators / Tag
+def read_local_operators_ver_from_file():
+    global operators_version_file
+    opVer = "0"
+    
+    if os.path.exists(operators_version_file):
+        try:
+            with open(operators_version_file, 'rb') as f:
+                opVer = pickle.load(f)
+    
+        except Exception as e:
+            printDebug(f"fire_read_operators_version(): {e}",cfg.PRINT_DEBUG_ERROR)
+    
+    return opVer
+def read_local_operators_from_file():
+    global operators_data_file
+    operators = []
+    if os.path.exists(operators_data_file):
+        try:
+            with open(operators_data_file, 'rb') as f:
+                operators = pickle.load(f)
+    
+        except Exception as e:
+            printDebug(f"read_local_operators_list(): {e}",cfg.PRINT_DEBUG_ERROR)
+            operators = []
+    
+    return operators
+def _operators_ver_int(v):
+    """Epoch-ms operatorsVer as int (string or number). Non-numeric → 0."""
+    if v is None:
+        return 0
+    if isinstance(v, bool):
+        return 0
+    if isinstance(v, (int, float)):
+        return int(v)
+    s = str(v).strip()
+    if not s:
+        return 0
+    try:
+        return int(s)
+    except Exception:
+        return 0
 
 # Bluetooth 
-def _load_paired_iots():
-    """Load paired IoT list from disk into Settings.PAIRED_IOTS."""
-    with cfg._paired_iots_lock:
-        if not os.path.exists(cfg.paired_iots_file):
-            cfg.PAIRED_IOTS = []
-            printDebug(f"No paired IoT(s) found", cfg.PRINT_DEBUG_MONITOR)
-            return
-        try:
-            with open(cfg.paired_iots_file, "r", encoding="utf-8") as f:
-                data = json.load(f)
-            cfg.PAIRED_IOTS = data if isinstance(data, list) else []
-            printDebug(f"Loaded {len(cfg.PAIRED_IOTS)} paired IoT(s)", True)
-
-            names = [e.get("ble_name", "") for e in cfg.PAIRED_IOTS if e.get("ble_name")]
-            if names:
-                printDebug("\n".join(f"   {n}" for n in names), True)
-        except Exception as e:
-            printDebug(f"ERROR: load paired IoTs: {e}", cfg.PRINT_DEBUG_ERROR)
-            cfg.PAIRED_IOTS = []
-def _save_paired_iots_unlocked():
-    """Caller must hold _paired_iots_lock."""
-    try:
-        os.makedirs(os.path.dirname(cfg.paired_iots_file), exist_ok=True)
-        tmp = cfg.paired_iots_file + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(cfg.PAIRED_IOTS, f, indent=2)
-        os.replace(tmp, cfg.paired_iots_file)
-        os.chmod(cfg.paired_iots_file, 0o600)
-    except Exception as e:
-        printDebug(f"ERROR: save paired IoTs: {e}", cfg.PRINT_DEBUG_ERROR)
-def _save_paired_iots():
-    with cfg._paired_iots_lock:
-        _save_paired_iots_unlocked()
-def enter_pair_mode(seconds: int = cfg.PAIR_MODE_SECONDS):
-    """Allow provisioning unknown BLE iOTs until deadline (Android started discover)."""
-    cfg.pair_mode_until = time.monotonic() + max(1, int(seconds))
-    printDebug(f"Pair mode ON (all unknown iOT) for {seconds}s", cfg.PRINT_DEBUG_MONITOR)
-def is_pair_mode_active() -> bool:
-    return time.monotonic() < cfg.pair_mode_until
-def allow_iot_pair_for_ble(device_id: str = "", ble_name: str = "", seconds: int = cfg.PAIR_MODE_SECONDS):
-    """IoT announced pair mode — allow BLE WiFi creds for that device only."""
-    keys = []
-    if device_id:
-        keys.append(device_id)
-    if ble_name:
-        keys.append(ble_name)
-    if not keys:
-        return False
-    for key in keys:
-        cfg.allow_iot_pair(key, seconds)
+async def bt_disconnect_device(device=None, ble_address: str = "", ble_name: str = "") -> None:
+    """Drop Base→IoT GATT. BLE is only for short wificred / pair:ok bursts."""
+    global BT_CLIENTS
+    addr = (ble_address or getattr(device, "address", "") or "").strip()
+    name = (ble_name or getattr(device, "name", "") or "").strip()
+    client = _bt_client_by_addr(addr) if addr else None
+    if client is None and name:
+        for a, c in list(BT_CLIENTS.items()):
+            for entry in lstBtConnectedDevices:
+                if (entry.get(CONNECT_ADR) or "").upper() != (a or "").upper():
+                    continue
+                if (entry.get(CONNECT_NAME) or "").strip().upper() == name.upper():
+                    client = c
+                    addr = a
+                    break
+            if client is not None:
+                break
+    if client is None and not addr:
+        return
     printDebug(
-        f"IoT pair allowed for BLE creds: device_id={device_id!r} ble_name={ble_name!r} ({seconds}s)",
-        cfg.PRINT_DEBUG_MONITOR,
-    )
-    return True
-def add_paired_iot(ble_address: str = "", ble_name: str = "") -> bool:
-    """Add or update a paired IoT. Returns True if list changed."""
-    addr = (ble_address or "").strip().upper()
-    name = (ble_name or "").strip()
-    if not addr and not name:
-        return False
-
-    with cfg._paired_iots_lock:
-        for entry in cfg.PAIRED_IOTS:
-            same = (
-                (addr and entry.get("ble_address", "").upper() == addr)
-                or (name and entry.get("ble_name", "") == name)
-            )
-            if same:
-                if addr:
-                    entry["ble_address"] = addr
-                if name:
-                    entry["ble_name"] = name
-               
-                _save_paired_iots_unlocked()
-                return True
-
-        cfg.PAIRED_IOTS.append({
-            "ble_address": addr,
-            "ble_name": name,
-            "paired_at": datetime.now(timezone.utc).isoformat(),
-        })
-        _save_paired_iots_unlocked()
-    printDebug(f"Paired IoT added: name={name!r} addr={addr!r}", cfg.PRINT_DEBUG_MONITOR)
-    _warn_paired_firestore_iot_mismatch()
-    return True
-def find_paired_iot_address(ble_name: str = "", ble_address: str = "") -> str:
-    """Return stored BLE address for a paired IoT (case-insensitive name/addr)."""
-    addr = (ble_address or "").strip().upper()
-    name = (ble_name or "").strip()
-    if not addr and not name:
-        return ""
-    with cfg._paired_iots_lock:
-        for entry in cfg.PAIRED_IOTS:
-            ea = (entry.get("ble_address") or "").strip()
-            en = (entry.get("ble_name") or "").strip()
-            if addr and ea.upper() == addr:
-                return ea
-            if name and en and en.upper() == name.upper():
-                return ea
-    return ""
-
-
-def remove_paired_iot(ble_address: str = "", ble_name: str = "") -> bool:
-    addr = (ble_address or "").strip().upper()
-    name = (ble_name or "").strip()
-    removed = False
-
-    with cfg._paired_iots_lock:
-        keep = []
-        for entry in cfg.PAIRED_IOTS:
-            ea = (entry.get("ble_address") or "").strip()
-            en = (entry.get("ble_name") or "").strip()
-            match = (
-                (addr and ea.upper() == addr)
-                or (name and en and en.upper() == name.upper())
-            )
-            if match:
-                removed = True
-            else:
-                keep.append(entry)
-        cfg.PAIRED_IOTS[:] = keep
-        if removed:
-            _save_paired_iots_unlocked()
-    if removed:
-        printDebug(f"Paired IoT removed: name={name!r}", cfg.PRINT_DEBUG_MONITOR)
-        _warn_paired_firestore_iot_mismatch()
-    return removed
-def should_send_ble_credentials(device) -> bool:
-    """
-    Send WiFi/MQTT creds over BLE only when IoT sent PAIRING
-    (iot_pair_allowed). Do not re-send just because the device is
-    already paired — that floods BT and breaks MQTT during connect.
-    """
-    addr = getattr(device, "address", "") or ""
-    name = getattr(device, "name", "") or ""
-    if cfg.is_iot_pair_allowed(ble_address=addr, ble_name=name):
-        return True
-    printDebug(
-        f"Skip BLE creds for {name} ({addr}): waiting for PAIRING",
+        f"BLE: disconnect {name or addr} (creds done — stay off air)",
         cfg.PRINT_DEBUG_BT,
     )
-    return False
+    try:
+        if client is not None and client.is_connected:
+            await client.disconnect()
+    except Exception:
+        pass
+    for k in list(BT_CLIENTS.keys()):
+        if addr and (k or "").upper() == addr.upper():
+            BT_CLIENTS.pop(k, None)
+    for entry in lstBtConnectedDevices:
+        ea = (entry.get(CONNECT_ADR) or "").upper()
+        en = (entry.get(CONNECT_NAME) or "").strip().upper()
+        if (addr and ea == addr.upper()) or (name and en == name.upper()):
+            entry[CONNECT_STATUS] = False
+async def bt_release_idle_ble_links() -> None:
+    """Drop all Base→IoT BLE links (MQTT is the live path once paired)."""
+    global BT_CLIENTS
+    for addr, client in list(BT_CLIENTS.items()):
+        name = ""
+        for entry in lstBtConnectedDevices:
+            if (entry.get(CONNECT_ADR) or "").upper() == (addr or "").upper():
+                name = (entry.get(CONNECT_NAME) or "").strip()
+                break
+        printDebug(
+            f"BLE: drop idle link {name or addr}",
+            cfg.PRINT_DEBUG_BT,
+        )
+        try:
+            if client is not None:
+                await client.disconnect()
+        except Exception:
+            pass
+        BT_CLIENTS.pop(addr, None)
+        for entry in lstBtConnectedDevices:
+            if (entry.get(CONNECT_ADR) or "").upper() == (addr or "").upper():
+                entry[CONNECT_STATUS] = False
 async def bt_discover():
     global lstBtConnectedDevices
     reported_no_devices = False
@@ -1888,70 +1922,107 @@ async def bt_discover():
     printDebug("\nStarting Bluetooth Discovery... ",cfg.PRINT_DEBUG_GENERAL)
     
     while True:
-        # Discover — BlueZ often returns InProgress if a prior scan/connect
-        # has not fully released the adapter; retry instead of crashing.
-        try:
-            devices = await BleakScanner.discover(timeout=3.0)
-        except BleakDBusError as e:
-            err = str(e)
-            if "InProgress" in err:
-                printDebug("BLE scan busy (InProgress) — retrying...", cfg.PRINT_DEBUG_BT)
-                await asyncio.sleep(3)
-                continue
-            printDebug(f"ERROR: BLE scan DBus: {e}", cfg.PRINT_DEBUG_ERROR)
-            await asyncio.sleep(5)
-            continue
-        except Exception as e:
-            printDebug(f"ERROR: BLE scan: {e}", cfg.PRINT_DEBUG_ERROR)
-            await asyncio.sleep(5)
-            continue
-
-        targets = [
-            d for d in devices
-            if d.name and d.name.startswith(TARGET_PREFIX)
-        ]
-        seen_addresses = {(d.address or "").upper() for d in targets}
-       
-        if not targets:
-            if not reported_no_devices:
-                reported_no_devices = True
-                for dev in lstBtConnectedDevices:
-                    dev[CONNECT_STATUS] = False
-                printDebug("BLE: No iOT devices in range.\n", cfg.PRINT_DEBUG_BT)
-        else:
-            reported_no_devices = False
-
-            # Only announce devices we have not seen before this session
-            new_targets = [
-                d for d in targets
-                if (d.address or "").upper() not in known_scan_addresses
-            ]
-            if new_targets:
-                printDebug(
-                    f"BLE: {len(new_targets)} new iOT device(s)",
-                    cfg.PRINT_DEBUG_BT,
-                )
-                for dev in new_targets:
-                    printDebug(f"  {dev.name}", cfg.PRINT_DEBUG_BT)
-                    known_scan_addresses.add((dev.address or "").upper())
-
-            # mark unseen devices offline
-            for dev in lstBtConnectedDevices:
-                if (dev.get(CONNECT_ADR) or "").upper() not in seen_addresses:
-                    dev[CONNECT_STATUS] = False
-            
-            for device in targets:
-                # In scan results ⇒ advertising. If we still think we're connected,
-                # the wheel likely power-cycled — force reconnect so PAIRING/wificred works.
-                await bt_connect(device, peer_is_advertising=True)
-                await bt_update_connection_status(device)
-                # Credentials are sent only on BLE PAIRING notify (see bt_on_iot_notify)
-
-            # Let BlueZ finish any connect-side discovery before next scan
+        if _ble_discover_paused:
             await asyncio.sleep(1)
+            continue
+        # Discover + connect under one adapter lock so BlueZ still has the
+        # device from this scan when we call connect() (stale BLEDevice → fail).
+        scan_retry_s = 0
+        try:
+            async with _get_ble_adapter_lock():
+                if _ble_discover_paused:
+                    continue
+                try:
+                    # Longer scan so BlueZ can pick up scan-response name;
+                    # match by service UUID if name still missing (see helper).
+                    targets = await _ble_scan_iot_devices(timeout=5.0)
+                except BleakDBusError as e:
+                    err = str(e)
+                    if "InProgress" in err:
+                        printDebug(
+                            "BLE scan busy (InProgress) — retrying...",
+                            cfg.PRINT_DEBUG_BT,
+                        )
+                        scan_retry_s = 3
+                        targets = None
+                    else:
+                        printDebug(
+                            f"ERROR: BLE scan DBus: {e}", cfg.PRINT_DEBUG_ERROR
+                        )
+                        scan_retry_s = 5
+                        targets = None
+                except Exception as e:
+                    printDebug(f"ERROR: BLE scan: {e}", cfg.PRINT_DEBUG_ERROR)
+                    scan_retry_s = 5
+                    targets = None
+
+                if targets is None:
+                    pass
+                else:
+                    seen_addresses = {
+                        (d.address or "").upper() for d in targets
+                    }
+
+                    if not targets:
+                        if not reported_no_devices:
+                            reported_no_devices = True
+                            for dev in lstBtConnectedDevices:
+                                dev[CONNECT_STATUS] = False
+                            printDebug(
+                                "BLE: No iOT devices in range.\n",
+                                cfg.PRINT_DEBUG_BT,
+                            )
+                        await bt_release_idle_ble_links()
+                    else:
+                        reported_no_devices = False
+
+                        new_targets = [
+                            d for d in targets
+                            if (d.address or "").upper()
+                            not in known_scan_addresses
+                        ]
+                        if new_targets:
+                            printDebug(
+                                f"BLE: {len(new_targets)} new iOT device(s)",
+                                cfg.PRINT_DEBUG_BT,
+                            )
+                            for dev in new_targets:
+                                printDebug(f"  {dev.name}", cfg.PRINT_DEBUG_BT)
+                                known_scan_addresses.add(
+                                    (dev.address or "").upper()
+                                )
+
+                        for dev in lstBtConnectedDevices:
+                            if (
+                                (dev.get(CONNECT_ADR) or "").upper()
+                                not in seen_addresses
+                            ):
+                                dev[CONNECT_STATUS] = False
+
+                        # Scan only — never hold GATT from the discover loop.
+                        # BLE connect is only for explicit wificred / pair:ok jobs
+                        # (#FOUND_MONITOR, #DISCOVER, #SEND_WIFI), then disconnect.
+                        await bt_release_idle_ble_links()
+
+                        await asyncio.sleep(1)
+        except Exception as e:
+            printDebug(f"ERROR: BLE discover loop: {e}", cfg.PRINT_DEBUG_ERROR)
+            await asyncio.sleep(5)
+            continue
+
+        if scan_retry_s:
+            await asyncio.sleep(scan_retry_s)
+            continue
 
         await asyncio.sleep(10)   # yield 10s
-async def bt_connect(device, *, peer_is_advertising: bool = False):
+async def bt_connect(
+    device,
+    *,
+    peer_is_advertising: bool = False,
+    find_timeout: float = 6.0,
+    connect_timeout: float | None = None,
+    connect_gap: float | None = None,
+):
     """Connect (or reuse) a Bleak client for this IoT.
 
     After a wheel power-cycle BlueZ/Bleak often still reports is_connected until
@@ -1959,61 +2030,112 @@ async def bt_connect(device, *, peer_is_advertising: bool = False):
     and reconnect so PAIRING → wificred can run.
     """
     global BT_CLIENTS
-    address = device.address
+    address = getattr(device, "address", "") or ""
+    name = getattr(device, "name", "") or address or "?"
+    gap_s = _BT_CONNECT_GAP_S if connect_gap is None else connect_gap
+    conn_timeout_s = (
+        _BT_CONNECT_TIMEOUT_S if connect_timeout is None else connect_timeout
+    )
 
-    existing = BT_CLIENTS.get(address)
-    if existing is None:
-        for k, v in list(BT_CLIENTS.items()):
-            if (k or "").upper() == (address or "").upper():
-                existing = v
-                address = k
-                break
+    existing = _bt_client_by_addr(address)
+    if existing is not None and existing.is_connected and not peer_is_advertising:
+        # Normalize key for later lookups
+        BT_CLIENTS[address] = existing
+        return True
 
-    if existing is not None and existing.is_connected:
-        if not peer_is_advertising:
-            return True
+    if existing is not None and existing.is_connected and peer_is_advertising:
         printDebug(
-            f"BLE: {getattr(device, 'name', '?')} advertising while cached "
-            f"connected — dropping stale link and reconnecting",
+            f"BLE: {name} advertising while cached connected — "
+            f"dropping stale link and reconnecting",
             cfg.PRINT_DEBUG_BT,
         )
         try:
             await existing.disconnect()
         except Exception:
             pass
-        BT_CLIENTS.pop(address, None)
         for k in list(BT_CLIENTS.keys()):
             if (k or "").upper() == (address or "").upper():
                 BT_CLIENTS.pop(k, None)
+        await asyncio.sleep(gap_s)
     elif existing is not None and not existing.is_connected:
-        BT_CLIENTS.pop(address, None)
+        for k in list(BT_CLIENTS.keys()):
+            if (k or "").upper() == (address or "").upper():
+                BT_CLIENTS.pop(k, None)
 
-    printDebug(f"Connecting BT : {device.name} ({device.address}) ... ",cfg.PRINT_DEBUG_GENERAL)
-    
-    client = BleakClient(device)
+    last_err = ""
+    for attempt in range(1, _BT_CONNECT_RETRIES + 1):
+        printDebug(
+            f"Connecting BT : {name} ({address}) try {attempt}/{_BT_CONNECT_RETRIES} ... ",
+            True,
+        )
+        client = None
+        try:
+            # Prefer the BLEDevice from the caller's scan. A nested
+            # find_device_by_address() starts another BlueZ scan and often
+            # races the discover loop → connect fails even though we saw the advert.
+            ble_dev = device
+            if attempt > 1 or not hasattr(device, "details"):
+                # PAIR_SCAN / FOUND_MONITOR already supply MAC — connect directly first.
+                if attempt == 1 and address and not hasattr(device, "details"):
+                    ble_dev = address
+                elif address:
+                    found = await BleakScanner.find_device_by_address(
+                        address, timeout=find_timeout
+                    )
+                    if found is not None:
+                        ble_dev = found
+                    elif not hasattr(device, "details"):
+                        ble_dev = address
+            if ble_dev is None:
+                last_err = "device not found in scan"
+                printDebug(
+                    f"ERROR bt_connect(), {name}: {last_err}",
+                    cfg.PRINT_DEBUG_ERROR,
+                )
+                await asyncio.sleep(gap_s)
+                continue
 
-    try:
-        await client.connect()
+            client = BleakClient(ble_dev)
+            await asyncio.wait_for(client.connect(), timeout=conn_timeout_s)
+            if not client.is_connected:
+                last_err = "not connected after connect()"
+                printDebug(
+                    f"ERROR bt_connect(), FAILED {name}: {last_err}",
+                    cfg.PRINT_DEBUG_ERROR,
+                )
+                try:
+                    await client.disconnect()
+                except Exception:
+                    pass
+                await asyncio.sleep(gap_s)
+                continue
 
-        if not client.is_connected:
-            printDebug(f"ERROR bt_connect(), FAILED {device.name}",cfg.PRINT_DEBUG_ERROR)
-            return False
+            async def _on_notify(sender, data, _device=device):
+                await bt_on_iot_notify(_device, data)
 
-        # Per-device notify handler so PAIRING/IDLE know which IoT spoke
-        async def _on_notify(sender, data, _device=device):
-            await bt_on_iot_notify(_device, data)
+            await client.start_notify(CHAR_UUID, _on_notify)
+            BT_CLIENTS[address] = client
+            printDebug(f"SUCCESSFUL ({name})", True)
+            return True
 
-        await client.start_notify(CHAR_UUID, _on_notify)
+        except Exception as e:
+            last_err = str(e)
+            printDebug(
+                f"ERROR: bt_connect(), {name} try {attempt}: {e}",
+                cfg.PRINT_DEBUG_ERROR,
+            )
+            if client is not None:
+                try:
+                    await client.disconnect()
+                except Exception:
+                    pass
+            await asyncio.sleep(gap_s)
 
-        # Store and reuse this client
-        BT_CLIENTS[device.address] = client
-
-        printDebug(f"SUCCESSFUL",cfg.PRINT_DEBUG_GENERAL)
-        return True
-
-    except Exception as e:
-        printDebug(f"ERROR: bt_connect(), {device.name}: {e}", cfg.PRINT_DEBUG_ERROR)
-        return False
+    printDebug(
+        f"ERROR: bt_connect(), {name}: gave up ({last_err})",
+        True,
+    )
+    return False
 async def bt_update_connection_status(device):
     global lstBtConnectedDevices
 
@@ -2079,8 +2201,6 @@ def _bt_client_by_addr(addr: str):
         if (k or "").upper() == key:
             return v
     return None
-
-
 async def bt_send_shoesh_to_iot(ble_name: str, ble_address: str = "") -> bool:
     """Send SHOESH over BLE if that IoT is currently connected; else soft-skip.
 
@@ -2177,7 +2297,375 @@ async def bt_send_credentials(device, force: bool = False):
         printDebug(f"ERROR: bt_send_credentials() {device.name}: {e}", cfg.PRINT_DEBUG_BT)
         return False
     return False
+def _get_ble_adapter_lock() -> asyncio.Lock:
+    global _ble_adapter_lock
+    if _ble_adapter_lock is None:
+        _ble_adapter_lock = asyncio.Lock()
+    return _ble_adapter_lock
+def _ble_adv_name(dev, adv=None) -> str:
+    """Best-effort BLE local name (device cache or scan-response local_name)."""
+    name = (getattr(dev, "name", None) or "") or ""
+    if name:
+        return name
+    if adv is not None:
+        name = (getattr(adv, "local_name", None) or "") or ""
+    return name
+def _ble_parse_geofence_mfg(adv):
+    """Return (unpaired: bool|None, type_code: int|None) from GeoFence mfg data."""
+    if adv is None:
+        return None, None
+    for _cid, raw in (getattr(adv, "manufacturer_data", None) or {}).items():
+        if not raw:
+            continue
+        data = bytes(raw)
+        offset = 0
+        # Some stacks include company ID 0xFFFF in the payload.
+        if len(data) >= 6 and data[0] == 0xFF and data[1] == 0xFF:
+            offset = 2
+        if len(data) < offset + 4:
+            continue
+        if data[offset] != ord("G") or data[offset + 1] != ord("F"):
+            continue
+        unpaired = data[offset + 2] == 1
+        type_code = data[offset + 3] & 0xFF
+        return unpaired, type_code
+    return None, None
+def _ble_iot_type_from_code(type_code) -> str:
+    if type_code == 1:
+        return IOT_TYPE_WHEEL
+    if type_code == 2:
+        return IOT_TYPE_VEHICLE
+    if type_code == 3:
+        return IOT_TYPE_MOBILE_MACHINE
+    if type_code == 4:
+        return IOT_TYPE_STATIONARY_MACHINE
+    return IOT_TYPE_WHEEL
+def _ble_adv_has_geofence_service(adv) -> bool:
+    if adv is None:
+        return False
+    svc = SERVICE_UUID.lower()
+    for u in getattr(adv, "service_uuids", None) or []:
+        if str(u).lower() == svc:
+            return True
+    unpaired, _type = _ble_parse_geofence_mfg(adv)
+    return unpaired is not None
+async def _ble_scan_iot_devices(timeout: float = 5.0):
+    """Scan for advertising GeoFence IoTs.
 
+    IoT puts the device name in the *scan response*, not the primary advert
+    (primary carries the service UUID). Android merges that into the BT list;
+    BlueZ/Bleak often returns name=None. Matching only ``name.startswith(iOT)``
+    then reports 'no devices' even while the wheel is advertising.
+    """
+    try:
+        found = await BleakScanner.discover(timeout=timeout, return_adv=True)
+    except TypeError:
+        devices = await BleakScanner.discover(timeout=timeout)
+        return [
+            d for d in devices
+            if (getattr(d, "name", None) or "").startswith(TARGET_PREFIX)
+        ]
+
+    # bleak>=0.21: dict[address] -> (BLEDevice, AdvertisementData)
+    if not isinstance(found, dict):
+        return [
+            d for d in found
+            if (getattr(d, "name", None) or "").startswith(TARGET_PREFIX)
+        ]
+
+    targets = []
+    for _addr, pair in found.items():
+        if not isinstance(pair, (tuple, list)) or len(pair) < 2:
+            continue
+        dev, adv = pair[0], pair[1]
+        name = _ble_adv_name(dev, adv)
+        by_name = bool(name) and name.startswith(TARGET_PREFIX)
+        by_svc = _ble_adv_has_geofence_service(adv)
+        if not (by_name or by_svc):
+            continue
+        if name and not (getattr(dev, "name", None) or ""):
+            try:
+                setattr(dev, "name", name)
+            except Exception:
+                pass
+        if not (getattr(dev, "name", None) or "") and by_svc:
+            # Keep connectable BLEDevice; invent a label for logs / pair allow
+            label = name or f"{TARGET_PREFIX}_uuid"
+            try:
+                setattr(dev, "name", label)
+            except Exception:
+                pass
+            printDebug(
+                f"BLE: GeoFence advert {dev.address} (no local name yet)",
+                cfg.PRINT_DEBUG_BT,
+            )
+        targets.append(dev)
+    return targets
+async def _ble_scan_iot_adverts(timeout: float = 8.0) -> list[dict]:
+    """Scan and return [{name, address, unpaired, iotType}] for app Pair picker."""
+    entries: list[dict] = []
+    seen: set[str] = set()
+
+    def _add(name: str, addr: str, unpaired, type_code):
+        name = (name or "").strip()
+        addr = (addr or "").strip()
+        key = (name or addr).upper()
+        if not key or key in seen:
+            return
+        # Prefer a real iOT* name; skip uuid-only placeholders when possible.
+        if name.startswith(f"{TARGET_PREFIX}_uuid") and not addr:
+            return
+        seen.add(key)
+        entries.append({
+            "name": name,
+            "address": addr,
+            "unpaired": True if unpaired is None else bool(unpaired),
+            "iotType": _ble_iot_type_from_code(type_code),
+        })
+
+    try:
+        found = await BleakScanner.discover(timeout=timeout, return_adv=True)
+    except TypeError:
+        devices = await BleakScanner.discover(timeout=timeout)
+        for d in devices:
+            name = (getattr(d, "name", None) or "").strip()
+            if not name.startswith(TARGET_PREFIX):
+                continue
+            _add(name, getattr(d, "address", "") or "", True, 1)
+        return entries
+
+    if isinstance(found, dict):
+        for _addr, pair in found.items():
+            if not isinstance(pair, (tuple, list)) or len(pair) < 2:
+                continue
+            dev, adv = pair[0], pair[1]
+            name = _ble_adv_name(dev, adv)
+            by_name = bool(name) and name.startswith(TARGET_PREFIX)
+            by_svc = _ble_adv_has_geofence_service(adv)
+            if not (by_name or by_svc):
+                continue
+            unpaired, type_code = _ble_parse_geofence_mfg(adv)
+            if not name:
+                name = f"{TARGET_PREFIX}_{getattr(dev, 'address', '')}"
+            _add(name, getattr(dev, "address", "") or "", unpaired, type_code)
+
+    # Also include BLE-connected wheels currently notifying PAIRING.
+    for info in list(lstBtConnectedDevices or []):
+        if not isinstance(info, dict):
+            continue
+        if not info.get(CONNECT_STATUS):
+            continue
+        name = (info.get(CONNECT_NAME) or "").strip()
+        addr = (info.get(CONNECT_ADR) or "").strip()
+        state = None
+        if addr:
+            state = _ble_last_state.get(addr.strip().upper())
+        if state is None and name:
+            state = _ble_last_state.get(name)
+        if state != cfg.CMD_BLE_PAIRING:
+            continue
+        _add(name, addr, True, 1)
+
+    # Prefer unpaired / pairing first, then name.
+    entries.sort(key=lambda e: (0 if e.get("unpaired") else 1, e.get("name") or ""))
+    return entries
+async def bt_pair_scan_for_android(android_from_id: str) -> int:
+    """BLE-scan Pairing/advertising IoTs and publish #PAIR_SCAN list to the app."""
+    global _ble_discover_paused
+
+    from_id = (android_from_id or "").strip()
+    enter_pair_mode(cfg.PAIR_MODE_SECONDS)
+    printDebug("PAIR_SCAN: scanning for advertising / pairing IoTs…", True)
+    _ble_discover_paused = True
+    devices: list[dict] = []
+    try:
+        await asyncio.sleep(0.25)
+        try:
+            async with _get_ble_adapter_lock():
+                devices = await _ble_scan_iot_adverts(timeout=5.0)
+        except Exception as e:
+            printDebug(f"PAIR_SCAN: BLE failed: {e}", cfg.PRINT_DEBUG_ERROR)
+            devices = []
+    finally:
+        _ble_discover_paused = False
+
+    # App Scan dialog: only unpaired / Pairing… IoTs (no already-paired clutter).
+    out = [d for d in devices if d.get("unpaired")]
+
+    printDebug(f"PAIR_SCAN: {len(out)} unpaired IoT(s) → app {from_id!r}", True)
+    try:
+        broker = globals().get("mqtt_broker")
+        client = getattr(broker, "client", None) if broker is not None else None
+        my_id = BT_NAME or getattr(broker, "client_id", "") or "base"
+        topic = (
+            f"{MqttService.MQTT_TOPIC_TO_ANDROID}/{from_id}"
+            if from_id
+            else MqttService.MQTT_TOPIC_TO_ANDROID
+        )
+        tx = {
+            MqttService.MQTT_SETTING_FROM_DEVICE_ID: my_id,
+            MqttService.MQTT_SETTING_TO_DEVICE_ID: from_id,
+            MqttService.MQTT_SETTING_TOPIC: topic,
+            MqttService.MQTT_SETTING_PAYLOAD: {"devices": out, "count": len(out)},
+            MqttService.MQTT_SETTING_CMD: MqttService.MQTT_CMD_PAIR_SCAN,
+        }
+        if client is not None:
+            client.publish(topic, json.dumps(tx))
+            printDebug(f"MQTT TX: {tx}", cfg.PRINT_MQTT_COMMS)
+        else:
+            printDebug("PAIR_SCAN: no MQTT client to publish reply", cfg.PRINT_DEBUG_ERROR)
+    except Exception as e:
+        printDebug(f"PAIR_SCAN publish failed: {e}", cfg.PRINT_DEBUG_ERROR)
+    return len(out)
+async def bt_send_pair_ok(
+    device,
+    mon_doc_id: str,
+    user_doc_id: str,
+    iot_type: str = IOT_TYPE_WHEEL,
+) -> bool:
+    """Write pair:ok>monDocId>userDocId>iotType so the IoT leaves CASE_PAIR."""
+    mon = (mon_doc_id or "").strip()
+    user = (user_doc_id or "").strip()
+    itype = (iot_type or IOT_TYPE_WHEEL).strip() or IOT_TYPE_WHEEL
+    name = getattr(device, "name", "") or getattr(device, "address", "") or "?"
+    if not mon:
+        printDebug(f"ERROR: bt_send_pair_ok {name}: missing monDocId", cfg.PRINT_DEBUG_ERROR)
+        return False
+    client = bt_get_client(device)
+    if client is None or not client.is_connected:
+        printDebug(f"ERROR: bt_send_pair_ok {name}: not connected", cfg.PRINT_DEBUG_ERROR)
+        return False
+    cmd = f"pair:ok>{mon}>{user}>{itype}"
+    try:
+        await client.write_gatt_char(CHAR_UUID, cmd.encode(), response=True)
+        printDebug(f"BLE ({name}): sent pair:ok mon={mon!r}", True)
+        return True
+    except Exception as e:
+        printDebug(f"ERROR: bt_send_pair_ok {name}: {e}", cfg.PRINT_DEBUG_ERROR)
+        return False
+async def bt_finish_pair_from_found_monitor(message: dict) -> bool:
+    """
+    After Android #FOUND_MONITOR: connect over BLE, push wificred, send pair:ok.
+    App Scan no longer uses phone BLE for pair:ok.
+    """
+    global WIFI_SSID, WIFI_PASSWORD, _ble_discover_paused
+
+    to_id = (message.get(MqttService.MQTT_SETTING_TO_DEVICE_ID) or "").strip()
+    payload = message.get(MqttService.MQTT_SETTING_PAYLOAD) or {}
+    if not isinstance(payload, dict):
+        payload = {}
+
+    mon_doc = str(payload.get("monDocId") or "").strip()
+    user_doc = str(payload.get("userDocId") or "").strip()
+    iot_type = str(payload.get("iotType") or IOT_TYPE_WHEEL).strip() or IOT_TYPE_WHEEL
+    ble_addr = str(payload.get("bleAddress") or "").strip()
+    ble_name = to_id or str(payload.get("iotName") or payload.get("monitorId") or "").strip()
+
+    if not mon_doc:
+        printDebug("FOUND_MONITOR BLE finish: missing monDocId — skip", cfg.PRINT_DEBUG_ERROR)
+        return False
+    if not ble_name and not ble_addr:
+        printDebug("FOUND_MONITOR BLE finish: no IoT name/address — skip", cfg.PRINT_DEBUG_ERROR)
+        return False
+
+    enter_pair_mode(cfg.PAIR_MODE_SECONDS)
+    if ble_name:
+        cfg.allow_iot_pair(ble_name, cfg.PAIR_MODE_SECONDS)
+        add_paired_iot(ble_name=ble_name, ble_address=ble_addr)
+    if ble_addr:
+        cfg.allow_iot_pair(ble_addr, cfg.PAIR_MODE_SECONDS)
+
+    if not WIFI_SSID:
+        WIFI_SSID, WIFI_PASSWORD = WifiCredentials.load_saved_credentials()
+
+    printDebug(
+        f"FOUND_MONITOR BLE finish → {ble_name or ble_addr} mon={mon_doc!r}",
+        True,
+    )
+
+    _ble_discover_paused = True
+    _pair_connect_kw = dict(
+        peer_is_advertising=True,
+        find_timeout=2.5,
+        connect_timeout=15.0,
+        connect_gap=0.6,
+    )
+    try:
+        async with _get_ble_adapter_lock():
+            device = None
+            already = _bt_client_by_addr(ble_addr) if ble_addr else None
+            if already is not None and already.is_connected:
+                class _Dev:
+                    pass
+
+                device = _Dev()
+                device.address = ble_addr
+                device.name = ble_name or ble_addr
+                ok = True
+            else:
+                want_n = (ble_name or "").strip().upper()
+                want_a = (ble_addr or "").strip().upper()
+                if want_a:
+                    class _Dev:
+                        pass
+
+                    device = _Dev()
+                    device.address = ble_addr
+                    device.name = ble_name or ble_addr
+                else:
+                    targets = await _ble_scan_iot_devices(timeout=3.0)
+                    for d in targets:
+                        dn = (getattr(d, "name", "") or "").strip().upper()
+                        da = (getattr(d, "address", "") or "").strip().upper()
+                        if want_n and dn == want_n:
+                            device = d
+                            break
+                        if want_a and da == want_a:
+                            device = d
+                            break
+
+                if device is None:
+                    printDebug(
+                        f"FOUND_MONITOR BLE finish: {ble_name or ble_addr} not found",
+                        cfg.PRINT_DEBUG_ERROR,
+                    )
+                    return False
+
+                ok = await bt_connect(device, **_pair_connect_kw)
+
+            if not ok:
+                printDebug(
+                    f"FOUND_MONITOR BLE finish: connect failed {ble_name or ble_addr}",
+                    cfg.PRINT_DEBUG_ERROR,
+                )
+                return False
+
+            await bt_update_connection_status(device)
+            try:
+                if WIFI_SSID:
+                    await bt_send_credentials(device, force=True)
+                    await asyncio.sleep(0.12)
+                sent = await bt_send_pair_ok(device, mon_doc, user_doc, iot_type)
+                if sent:
+                    name_out = getattr(device, "name", "") or ble_name
+                    addr_out = getattr(device, "address", "") or ble_addr
+                    add_paired_iot(ble_name=name_out, ble_address=addr_out)
+                    # MQTT #PING can arrive before Firestore snapshot — accept until then
+                    if name_out:
+                        cfg.mark_iot_mqtt_pending(name_out)
+                    if addr_out:
+                        cfg.mark_iot_mqtt_pending(addr_out)
+                    if ble_name and ble_name != name_out:
+                        cfg.mark_iot_mqtt_pending(ble_name)
+                return sent
+            finally:
+                # Pairing burst done — stay disconnected (MQTT is the live link)
+                await bt_disconnect_device(device)
+    except Exception as e:
+        printDebug(f"FOUND_MONITOR BLE finish failed: {e}", cfg.PRINT_DEBUG_ERROR)
+        return False
+    finally:
+        _ble_discover_paused = False
 async def bt_force_send_wifi(to_id: str = "") -> int:
     """
     Force WiFi/MQTT creds over BLE to IoT(s).
@@ -2220,12 +2708,101 @@ async def bt_force_send_wifi(to_id: str = "") -> int:
         dev.address = addr
         dev.name = name
         print(f"SEND_WIFI: forcing BLE creds → {name} ({addr})", flush=True)
-        if await bt_send_credentials(dev, force=True):
-            add_paired_iot(ble_address=addr, ble_name=name)
-            sent += 1
+        try:
+            if await bt_send_credentials(dev, force=True):
+                add_paired_iot(ble_address=addr, ble_name=name)
+                sent += 1
+        finally:
+            await bt_disconnect_device(dev)
 
     print(f"SEND_WIFI: sent to {sent}/{len(candidates)} device(s)", flush=True)
-    return sent 
+    return sent
+async def bt_broadcast_wifi_on_discover() -> int:
+    """
+    Android #DISCOVER: open pair window, scan for advertising iOT* devices,
+    connect, and push WiFi/MQTT creds to each (no wait for PAIRING notify).
+
+    Pauses the background bt_discover loop so BlueZ is not scanning while we
+    connect — that race is the usual cause of "saw advert, connect failed".
+    """
+    global WIFI_SSID, WIFI_PASSWORD, _ble_discover_paused
+
+    enter_pair_mode(cfg.PAIR_MODE_SECONDS)
+
+    if not WIFI_SSID:
+        WIFI_SSID, WIFI_PASSWORD = WifiCredentials.load_saved_credentials()
+    if not WIFI_SSID:
+        printDebug("DISCOVER: no saved WiFi SSID — cannot broadcast creds", True)
+        return 0
+
+    printDebug("DISCOVER: scanning for advertising IoTs to send WiFi creds…", True)
+    _ble_discover_paused = True
+    sent = 0
+    try:
+        # Let an in-flight BleakScanner.discover() finish and release the adapter
+        await asyncio.sleep(1.0)
+        try:
+            async with _get_ble_adapter_lock():
+                targets = await _ble_scan_iot_devices(timeout=8.0)
+                if not targets:
+                    printDebug(
+                        "DISCOVER: no advertising IoTs found "
+                        "(name or GeoFence service UUID)",
+                        True,
+                    )
+                    return 0
+
+                printDebug(f"DISCOVER: {len(targets)} advertising IoT(s)", True)
+                for device in targets:
+                    name = getattr(device, "name", "") or ""
+                    addr = getattr(device, "address", "") or ""
+                    cfg.allow_iot_pair(addr, cfg.PAIR_MODE_SECONDS)
+                    cfg.allow_iot_pair(name, cfg.PAIR_MODE_SECONDS)
+                    printDebug(
+                        f"DISCOVER: connect + WiFi creds → {name} ({addr})",
+                        True,
+                    )
+
+                    already = _bt_client_by_addr(addr)
+                    if already is not None and already.is_connected:
+                        ok = True
+                        printDebug(
+                            f"DISCOVER: reusing BLE link to {name}",
+                            cfg.PRINT_DEBUG_BT,
+                        )
+                    else:
+                        # Connect under same lock, using this scan's BLEDevice
+                        ok = await bt_connect(
+                            device, peer_is_advertising=False
+                        )
+                    await bt_update_connection_status(device)
+                    if not ok:
+                        printDebug(
+                            f"DISCOVER: could not connect to {name}",
+                            cfg.PRINT_DEBUG_ERROR,
+                        )
+                        continue
+                    try:
+                        if await bt_send_credentials(device, force=True):
+                            add_paired_iot(ble_address=addr, ble_name=name)
+                            sent += 1
+                            printDebug(f"DISCOVER: sent WiFi creds to {name}", True)
+                        else:
+                            printDebug(
+                                f"DISCOVER: failed to send creds to {name}",
+                                cfg.PRINT_DEBUG_ERROR,
+                            )
+                    finally:
+                        await bt_disconnect_device(device)
+                    await asyncio.sleep(_BT_CONNECT_GAP_S)
+        except Exception as e:
+            printDebug(f"DISCOVER: BLE failed: {e}", cfg.PRINT_DEBUG_ERROR)
+            return sent
+    finally:
+        _ble_discover_paused = False
+
+    printDebug(f"DISCOVER: WiFi creds sent to {sent} IoT(s)", True)
+    return sent
 def bt_get_name():
     printDebug("Getting Bluetooth Name... ",cfg.PRINT_DEBUG_GENERAL)
     try:
@@ -2249,9 +2826,9 @@ def bt_get_name():
         printDebug(f"Error: bt_get_name(), {e}",cfg.PRINT_DEBUG_ERROR)
         return ""
 def bt_get_client(device):
-    if device.address in BT_CLIENTS and BT_CLIENTS[device.address].is_connected:
-        return BT_CLIENTS.get(device.address)
-    return None
+    """Return live BleakClient for device (address match is case-insensitive)."""
+    addr = getattr(device, "address", "") or ""
+    return _bt_client_by_addr(addr)
 async def bt_notification_handler(sender, data):
     """Legacy unused; prefer per-device handler from bt_connect."""
     printDebug(f"[notify] {sender}: {data}", cfg.PRINT_DEBUG_GENERAL)
@@ -2278,6 +2855,30 @@ async def bt_on_iot_notify(device, data):
 
     #printDebug(f"BLE RX ({name}): {text}", cfg.PRINT_DEBUG_BT)
 
+    state_cmds = {cfg.CMD_BLE_PAIRING, cfg.CMD_BLE_WIFI_OK, cfg.CMD_BLE_IDLE}
+    state_changed = True
+    if cmd in state_cmds:
+        keys = []
+        if addr:
+            keys.append(addr.strip().upper())
+        if name:
+            keys.append(name.strip())
+        if not keys:
+            keys = ["?"]
+        prev = None
+        for k in keys:
+            if k in _ble_last_state:
+                prev = _ble_last_state[k]
+                break
+        state_changed = prev != cmd
+        for k in keys:
+            _ble_last_state[k] = cmd
+        if not state_changed:
+            if cmd == cfg.CMD_BLE_IDLE:
+                return
+            if cmd == cfg.CMD_BLE_WIFI_OK:
+                return
+
     if cmd == cfg.CMD_BLE_PAIRING:
         enter_pair_mode(cfg.PAIR_MODE_SECONDS)
 
@@ -2285,32 +2886,35 @@ async def bt_on_iot_notify(device, data):
         remaining = max(1, int(cfg.pair_mode_until - time.monotonic()))
         cfg.allow_iot_pair(addr, remaining)
         cfg.allow_iot_pair(name, remaining)
-        printDebug(f"BLE ({name}): PAIRING", True)
+        if state_changed:
+            printDebug(f"BLE ({name}): PAIRING", True)
 
         if await bt_send_credentials(device):
             add_paired_iot(ble_address=addr, ble_name=name)
-            printDebug(f"BLE ({name}): Sent Credentials (Waiting for WIFI_OK)", True)
+            if state_changed:
+                printDebug(f"BLE ({name}): Sent Credentials (Waiting for WIFI_OK)", True)
         return
 
     if cmd == cfg.CMD_BLE_WIFI_OK:
-        # Stop further BLE credential writes so IoT can receive MQTT #PING
+        # Stop BLE credential writes; keep MQTT accepted until Firestore snapshot
         cfg.clear_iot_pair(ble_address=addr, ble_name=name)
-        printDebug(f"BLE ({name}): WIFI_OK", True)
+        cfg.mark_iot_mqtt_pending(name)
+        cfg.mark_iot_mqtt_pending(addr)
+        printDebug(f"BLE ({name}): WIFI_OK — disconnecting", True)
+        await bt_disconnect_device(ble_address=addr, ble_name=name)
         return
 
     if cmd == cfg.CMD_BLE_IDLE:
         cfg.clear_iot_pair(ble_address=addr, ble_name=name)
-        printDebug(f"BLE ({name}): IDLE", True)
+        printDebug(f"BLE ({name}): IDLE — disconnecting", True)
+        await bt_disconnect_device(ble_address=addr, ble_name=name)
         return
 
 async def main():
-    global WIFI_SSID
-    global WIFI_PASSWORD
-    global BT_NAME
-    global IP_ADDRESS
-    global mqtt_broker
-    global new_operator_data_available
-    global _new_operator_data_since
+    global WIFI_SSID, WIFI_PASSWORD, BT_NAME, IP_ADDRESS
+    global mqtt_broker, new_operator_data_available, _new_operator_data_since
+    global _pair_busy, _pair_from_device_id, _pair_to_device_id
+
     casePtr = 0
 
     while True:
@@ -2537,17 +3141,41 @@ async def main():
                         # Unpaired IoT #PING → SHOESH over BLE (stop MQTT to this base)
                         elif command == cfg.CMD_BLE_SHOESH:
                             iot_id = message.get(MqttService.MQTT_SETTING_FROM_DEVICE_ID, "")
-                            printDebug(
-                                f"IoT {iot_id!r} tried to connect to this base but is not registered "
-                                f"— sending BLE {cfg.CMD_BLE_SHOESH}",
-                                True,
-                            )
-                            asyncio.create_task(bt_send_shoesh_to_iot(iot_id))
+                            sent = await bt_send_shoesh_to_iot(iot_id)
+                            if sent:
+                                printDebug(
+                                    f"IoT {iot_id!r} is not registered — sent BLE {cfg.CMD_BLE_SHOESH}",
+                                    True,
+                                )
 
-                        # PAIR — open 60s BLE pair window
-                        # IoT must then send PAIRING over BLE to receive WiFi creds
+                        # PAIR — open pair window + push WiFi creds to all advertising IoTs
                         elif command == MqttService.MQTT_CMD_DISCOVERY:
-                            enter_pair_mode(cfg.PAIR_MODE_SECONDS)
+                            asyncio.create_task(bt_broadcast_wifi_on_discover())
+
+                        # FOUND_MONITOR — BLE wificred + pair:ok (Scan dialog path)
+                        elif command == MqttService.MQTT_CMD_FOUND_MONITOR:
+                            _pair_busy = True
+                            _pair_from_device_id = message.get(MqttService.MQTT_SETTING_FROM_DEVICE_ID, "")
+                            _pair_to_device_id = message.get(MqttService.MQTT_SETTING_TO_DEVICE_ID, "")
+                            
+                            asyncio.create_task(
+                                bt_finish_pair_from_found_monitor(message)
+                            )
+
+                        # PING — End of PAIR (Send PAIR_RESULT to Android)
+                        elif command == MqttService.MQTT_CMD_PING:     
+                            if _pair_busy:
+                                _pair_busy = False
+                                asyncio.create_task(
+                                    _send_pair_result_to_android(_pair_from_device_id, _pair_to_device_id, "OK")
+                                )
+
+                        # Pair Scan — BLE list of advertising / Pairing IoTs for app picker
+                        elif command == MqttService.MQTT_CMD_PAIR_SCAN:
+                            android_id = message.get(
+                                MqttService.MQTT_SETTING_FROM_DEVICE_ID, ""
+                            ) or ""
+                            asyncio.create_task(bt_pair_scan_for_android(android_id))
 
                         # Force BLE WiFi/MQTT credentials to IoT(s)
                         elif command == MqttService.MQTT_CMD_SEND_WIFI:
@@ -2556,19 +3184,47 @@ async def main():
 
                         # Unpair — remove IoT from local paired list; SHOESH over BLE if connected
                         elif command == MqttService.MQTT_CMD_UNPAIR_MONITOR:
-                            to_id = message.get(MqttService.MQTT_SETTING_TO_DEVICE_ID, "") or ""
-                            # Capture address before remove so BLE SHOESH can still find the client
-                            paired_addr = find_paired_iot_address(ble_name=to_id)
-                            removed = remove_paired_iot(ble_name=to_id)
+                            to_id = (
+                                message.get("_unpair_name")
+                                or message.get(MqttService.MQTT_SETTING_TO_DEVICE_ID, "")
+                                or ""
+                            )
+                            paired_addr = message.get("_unpair_addr") or ""
+                            if not paired_addr:
+                                paired_addr = find_paired_iot_address(
+                                    ble_name=to_id, ble_address=to_id
+                                )
+                            # MQTT callback already removed when possible; retry if needed.
+                            removed = remove_paired_iot_by_any_id(to_id)
                             printDebug(
                                 f"UNPAIR_MONITOR: ble_name={to_id!r} addr={paired_addr!r} "
                                 f"removed={removed}",
-                                cfg.PRINT_DEBUG_MONITOR,
+                                True,
                             )
-                            if to_id:
+                            if to_id or paired_addr:
                                 asyncio.create_task(
                                     bt_send_shoesh_to_iot(to_id, ble_address=paired_addr)
                                 )
+
+                        # Unpair All — clear paired list; SHOESH each over BLE if connected
+                        elif command == MqttService.MQTT_CMD_UNPAIR_ALL:
+                            removed = message.get("_unpaired_entries")
+                            if not isinstance(removed, list):
+                                removed = clear_all_paired_iots()
+                            else:
+                                # List already cleared in MQTT callback
+                                pass
+                            printDebug(
+                                f"UNPAIR_ALL: removed={len(removed)}",
+                                True,
+                            )
+                            for entry in removed:
+                                name = (entry.get("ble_name") or "").strip()
+                                addr = (entry.get("ble_address") or "").strip()
+                                if name or addr:
+                                    asyncio.create_task(
+                                        bt_send_shoesh_to_iot(name, ble_address=addr)
+                                    )
 
                         # Connect Base
                         elif command == MqttService.MQTT_CMD_CONNECT_BASE:

@@ -24,7 +24,7 @@ chown "$APP_USER:$APP_USER" "$APP_DIR"
 if [ "$SCRIPT_DIR" != "$APP_DIR" ]; then
     APP_FILES=(
         GeoFenceClient.py Settings.py WifiCredentials.py MqttCredentials.py
-        MqttService.py SqlLite.py ConfigureRaspberry.sh InstallService.sh
+        MqttService.py SqlLite.py SetupBase.sh InstallService.sh
         geofence.service geofence.conf.example 50-geofence-networkmanager.rules
         requirements.txt WifiSetupGui.py geofence-wifi-setup.desktop
         JournalGui.py geofence-journal.desktop SetupTrinityUser.sh ssh_keys
@@ -43,7 +43,7 @@ fi
 
 if [ ! -x "$VENV_PYTHON" ]; then
     echo "ERROR: Python venv not found at $VENV_PYTHON"
-    echo "Run ConfigureRaspberry.sh first."
+    echo "Run SetupBase.sh first."
     exit 1
 fi
 

@@ -96,6 +96,46 @@ def restart_geofence_service() -> tuple[bool, str]:
     return False, err
 
 
+def show_result_dialog(parent: tk.Tk, success: bool, title: str, message: str) -> None:
+    """Modal result dialog: green tick on pass, red X on fail."""
+    win = tk.Toplevel(parent)
+    win.title(title)
+    win.transient(parent)
+    win.resizable(False, False)
+    win.grab_set()
+
+    frm = ttk.Frame(win, padding=16)
+    frm.pack(fill=tk.BOTH, expand=True)
+
+    mark = "✓" if success else "✕"
+    color = "#1aa34a" if success else "#d32f2f"
+    tk.Label(
+        frm,
+        text=mark,
+        font=("DejaVu Sans", 36, "bold"),
+        fg=color,
+    ).pack(pady=(0, 8))
+
+    ttk.Label(
+        frm,
+        text=message,
+        wraplength=360,
+        justify=tk.CENTER,
+    ).pack(pady=(0, 12))
+
+    ttk.Button(frm, text="OK", command=win.destroy).pack()
+
+    win.update_idletasks()
+    px = parent.winfo_rootx()
+    py = parent.winfo_rooty()
+    pw = parent.winfo_width()
+    ph = parent.winfo_height()
+    ww = win.winfo_reqwidth()
+    wh = win.winfo_reqheight()
+    win.geometry(f"+{px + (pw - ww) // 2}+{py + (ph - wh) // 2}")
+    win.wait_window()
+
+
 class WifiSetupApp(tk.Tk):
     def __init__(self):
         super().__init__()
@@ -236,20 +276,29 @@ class WifiSetupApp(tk.Tk):
         self._set_busy(False)
         if not ok:
             self.status_var.set(err or "Save failed.")
-            messagebox.showerror("WiFi Setup Failed", err or "Could not verify credentials.")
+            show_result_dialog(
+                self,
+                False,
+                "WiFi Setup Failed",
+                err or "Could not verify credentials.",
+            )
             return
 
         if restart_ok:
-            self.status_var.set(f"Saved '{ssid}' and restarted Service.")
-            messagebox.showinfo(
+            self.status_var.set("WiFi connected and service started")
+            show_result_dialog(
+                self,
+                True,
                 "WiFi Setup Complete",
-                f"Credentials for '{ssid}' verified and saved.\n\n{restart_msg}",
+                "WiFi connected and service started",
             )
         else:
             self.status_var.set(f"Saved '{ssid}', but service restart failed.")
-            messagebox.showwarning(
+            show_result_dialog(
+                self,
+                False,
                 "Saved — restart needed",
-                f"Credentials for '{ssid}' were saved, but the service did not restart:\n\n"
+                f"WiFi credentials were saved, but the service did not start:\n\n"
                 f"{restart_msg}\n\n"
                 f"Run manually:\n  sudo systemctl restart {SERVICE_NAME}",
             )

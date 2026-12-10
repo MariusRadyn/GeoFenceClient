@@ -44,7 +44,7 @@ APP_FILES=(
     MqttCredentials.py
     MqttService.py
     SqlLite.py
-    ConfigureRaspberry.sh
+    SetupBase.sh
     InstallService.sh
     geofence.service
     geofence.conf.example
@@ -222,7 +222,7 @@ fi
 echo "Set Bluetooth Name"
 MAC=$(hciconfig hci0 | grep "BD Address" | awk '{print $3}')
 MAC_CLEAN=${MAC//:/}
-BLE_NAME="geobase_${MAC_CLEAN}"
+BLE_NAME="base_${MAC_CLEAN}"
 echo "$BLE_NAME"
 sudo bluetoothctl system-alias "$BLE_NAME" 
 
@@ -262,7 +262,7 @@ if [ -n "$INSTALL_SERVICE" ]; then
     echo "Installing GeoFence systemd service..."
     # WinSCP/Windows uploads often use CRLF; that breaks the #! shebang
     # ("cannot execute: required file not found"). Strip CR and run via bash.
-    sed -i 's/\r$//' "$INSTALL_SERVICE" "$APP_DIR/ConfigureRaspberry.sh" 2>/dev/null || true
+    sed -i 's/\r$//' "$INSTALL_SERVICE" "$APP_DIR/SetupBase.sh" 2>/dev/null || true
     chmod +x "$INSTALL_SERVICE"
     bash "$INSTALL_SERVICE"
 else

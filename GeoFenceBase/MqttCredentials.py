@@ -143,8 +143,6 @@ def get_mqtt_wss_host() -> str:
         return host
     except Exception:
         return ""
-
-
 def set_mqtt_wss_host(host: str) -> bool:
     host = (host or "").strip()
     if not host:
@@ -156,8 +154,6 @@ def set_mqtt_wss_host(host: str) -> bool:
     os.replace(tmp, MQTT_WSS_HOST_FILE)
     os.chmod(MQTT_WSS_HOST_FILE, 0o600)
     return True
-
-
 def get_mqtt_payload_for_role(role: str) -> dict:
     """Return {mqttUser, mqttPw} for the given role, or {} if not configured."""
     user, pw = get_role_credentials(role)
@@ -251,8 +247,6 @@ def _local_ipv4_addresses() -> list[str]:
     except Exception:
         pass
     return ips
-
-
 def _ensure_wss_certs():
     """Create a self-signed cert for Mosquitto WSS (port 9002) if missing."""
     _sudo_run(["mkdir", "-p", MOSQUITTO_CERT_DIR], check=False)
@@ -309,8 +303,6 @@ def _ensure_wss_certs():
     _sudo_run(["chmod", "644", MOSQUITTO_CERT_FILE], check=False)
     _sudo_run(["chmod", "640", MOSQUITTO_KEY_FILE], check=False)
     printDebug(f"Created WSS certificate SAN={san}", set.PRINT_DEBUG_MQTT_CREDS)
-
-
 def _sudo_run(cmd: list, **kwargs):
     return subprocess.run(["sudo"] + cmd, **kwargs)
 def _disable_conflicting_mosquitto_snippets():

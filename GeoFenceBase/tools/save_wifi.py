@@ -92,7 +92,7 @@ def main() -> int:
         return 1
 
     if not ok:
-        print(json.dumps({"ok": False, "error": "verify/join failed — not saved"}))
+        print(json.dumps({"ok": False, "error": "WiFi credentials failed — not saved"}))
         return 1
 
     print(json.dumps({"ok": True, "ssid": ssid}))

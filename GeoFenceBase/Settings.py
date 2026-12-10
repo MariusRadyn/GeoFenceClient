@@ -166,19 +166,24 @@ CMD_BLE_IDLE = "IDLE"        # IoT left pair mode / timeout
 CMD_BLE_WIFI_OK = "WIFI_OK"  # IoT accepted creds — stop BLE resends (frees RF for MQTT)
 CMD_BLE_SHOESH = "SHOESH"  # Reject: not paired to this base — IoT stops MQTT to us
 
-# Each entry: { "ble_address", "ble_name", "paired_at" }
-PAIRED_IOTS: List[dict] = []
+# Each entry was previously persisted in paired_iots.json.
+# Paired = in Firestore monitors (FIRESTORE_IOT_KEYS), updated by the listener.
+PAIRED_IOTS: List[dict] = []  # unused; kept so old callers do not crash
+FIRESTORE_IOT_KEYS: set = set()  # uppercased monitorId / name / doc id
 # BLE pairing / reject:
-# 1) Android #DISCOVER opens a 60s pair window on the base.
-# 2) IoT sends "PAIRING" over BLE → if paired or pair window open, send WiFi/MQTT creds.
+# 1) Android #DISCOVER opens a 60s pair window and pushes WiFi/MQTT creds over BLE
+#    to every advertising iOT* device (scan + connect + wificred).
+# 2) IoT may also send "PAIRING" over BLE → base sends WiFi/MQTT creds again if needed.
 # 3) IoT sends "WIFI_OK" when creds accepted → base stops BLE resends (frees RF for MQTT).
 # 4) IoT sends "IDLE" when pair mode ends → base clears allow for that device.
 # 5) Unpaired IoT MQTT #PING → base sends "SHOESH" over BLE so IoT stops MQTT to this base.
-# Re-provision: IoT must send PAIRING again (do not spam paired devices every scan).
+# Re-provision: Android #DISCOVER / #SEND_WIFI, or IoT PAIRING again.
 PAIR_MODE_SECONDS = 60
 pair_mode_until = 0.0  # monotonic deadline; 0 = inactive
 # ble address/name -> monotonic deadline (IoT sent PAIRING over BLE)
 iot_pair_allowed: dict = {}
+# After WIFI_OK, BLE allow is cleared; keep MQTT accepted until Firestore snapshot.
+iot_mqtt_pending: dict = {}
 paired_iots_file = os.path.expanduser("~/Secure/paired_iots.json")
 
 #MQTT callbacks and the BLE/async main loop can touch that data from different threads. 
@@ -193,18 +198,82 @@ def is_pair_mode_active() -> bool:
     return time.monotonic() < float(pair_mode_until or 0.0)
 
 
-def is_iot_paired(ble_address: str = "", ble_name: str = "") -> bool:
-    addr = (ble_address or "").strip().upper()
-    name = (ble_name or "").strip()
+def _iot_key(value: str = "") -> str:
+    return (value or "").replace("\x00", "").strip().upper()
 
+
+def set_firestore_iot_keys(keys) -> None:
+    """Replace in-memory paired keys from the Firestore monitor snapshot."""
     with _paired_iots_lock:
-        for entry in PAIRED_IOTS:
-            if addr and entry.get("ble_address", "").upper() == addr:
+        FIRESTORE_IOT_KEYS.clear()
+        for k in keys or []:
+            nk = _iot_key(str(k))
+            # Skip placeholders — they must not count as a paired device id
+            if not nk or nk in ("NONE", "NULL", "UNKNOWN", "NEW ITEM"):
+                continue
+            FIRESTORE_IOT_KEYS.add(nk)
+
+
+def firestore_iot_key_count() -> int:
+    with _paired_iots_lock:
+        return len(FIRESTORE_IOT_KEYS)
+
+
+def _iot_keys_match(candidate: str, keys: set) -> bool:
+    """Match device id against Firestore keys (case/format tolerant)."""
+    c = _iot_key(candidate)
+    if not c or c in ("NONE", "NULL", "UNKNOWN"):
+        return False
+    if c in keys:
+        return True
+    # MAC variants: AA:BB:CC ↔ AABBCC
+    calnum = "".join(ch for ch in c if ch.isalnum())
+    if len(calnum) >= 8:
+        for k in keys:
+            if "".join(ch for ch in k if ch.isalnum()) == calnum:
                 return True
-            if name and entry.get("ble_name", "") == name:
-                return True
-            
     return False
+
+
+def is_iot_paired(ble_address: str = "", ble_name: str = "") -> bool:
+    """True if this IoT is in Firestore, BLE pair-allow, or post-WIFI_OK grace."""
+    import time
+    if is_iot_pair_allowed(ble_address=ble_address, ble_name=ble_name, device_id=ble_name):
+        return True
+    addr = _iot_key(ble_address)
+    name = _iot_key(ble_name)
+    now = time.monotonic()
+    with _paired_iots_lock:
+        expired = [k for k, t in iot_mqtt_pending.items() if t < now]
+        for k in expired:
+            del iot_mqtt_pending[k]
+        if _iot_keys_match(name, FIRESTORE_IOT_KEYS):
+            return True
+        if _iot_keys_match(addr, FIRESTORE_IOT_KEYS):
+            return True
+        if name and name in iot_mqtt_pending:
+            return True
+        if addr and addr in iot_mqtt_pending:
+            return True
+        # Pending dict may hold mixed-case originals
+        for c in (ble_name, ble_address):
+            raw = (c or "").strip()
+            if raw and raw in iot_mqtt_pending:
+                return True
+    return False
+
+
+def mark_iot_mqtt_pending(device_key: str, seconds: int = 180) -> bool:
+    """Accept MQTT from this IoT until Firestore lists it (or timeout)."""
+    key = (device_key or "").strip()
+    if not key:
+        return False
+    import time
+    deadline = time.monotonic() + max(1, int(seconds))
+    with _paired_iots_lock:
+        iot_mqtt_pending[key] = deadline
+        iot_mqtt_pending[key.upper()] = deadline
+    return True
 def allow_iot_pair(device_key: str, seconds: int = PAIR_MODE_SECONDS) -> bool:
     """Allow BLE WiFi-cred send for this IoT (address or BLE name) for a limited time."""
     key = (device_key or "").strip()
@@ -231,6 +300,22 @@ def clear_iot_pair(device_key: str = "", ble_address: str = "", ble_name: str = 
         for k in list(iot_pair_allowed.keys()):
             if k in keys or k.upper() in keys:
                 del iot_pair_allowed[k]
+                removed = True
+    return removed
+def clear_iot_mqtt_pending(device_key: str = "", ble_address: str = "", ble_name: str = "") -> bool:
+    keys = set()
+    for c in (device_key, ble_address, ble_name):
+        c = (c or "").strip()
+        if c:
+            keys.add(c)
+            keys.add(c.upper())
+    if not keys:
+        return False
+    removed = False
+    with _paired_iots_lock:
+        for k in list(iot_mqtt_pending.keys()):
+            if k in keys or k.upper() in keys:
+                del iot_mqtt_pending[k]
                 removed = True
     return removed
 def is_iot_pair_allowed(ble_address: str = "", ble_name: str = "", device_id: str = "") -> bool:

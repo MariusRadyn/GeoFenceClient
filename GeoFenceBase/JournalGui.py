@@ -57,7 +57,7 @@ def _run_service_config(
     args: list[str], *, ask_password: bool = False
 ) -> tuple[bool, dict]:
     """
-    ask_password=False → sudo -n (NOPASSWD --get-verbose only).
+    ask_password=False → sudo -n (NOPASSWD --get-verbose / --get-wifi).
     ask_password=True  → pkexec GUI admin password (or sudo -S fallback).
     """
     if ask_password:
@@ -95,10 +95,31 @@ def _run_service_config(
     return False, data
 
 
+def get_bluetooth_alias() -> str:
+    """Raspberry Pi BLE adapter alias (same as GeoFence base MQTT/BT name)."""
+    try:
+        result = subprocess.run(
+            ["bluetoothctl", "show"],
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=5,
+        )
+        for line in result.stdout.splitlines():
+            if "Alias:" in line:
+                name = line.split("Alias:", 1)[1].strip()
+                if name:
+                    return name
+    except Exception:
+        pass
+    return SERVICE_NAME
+
+
 class JournalGui(tk.Tk):
     def __init__(self):
         super().__init__()
-        self.title(f"Service Monitor — {SERVICE_NAME}")
+        self._display_name = get_bluetooth_alias()
+        self.title(f"Service Monitor — {self._display_name}")
         self.geometry("900x560")
         self.minsize(640, 400)
 
@@ -111,6 +132,7 @@ class JournalGui(tk.Tk):
         self._boot_only = tk.BooleanVar(value=True)
         self._show_meta = tk.BooleanVar(value=False)  # False = messages only (-o cat)
         self._verbose = False
+        self._wifi = False
 
         self._build_ui()
         self.protocol("WM_DELETE_WINDOW", self.on_close)
@@ -118,6 +140,7 @@ class JournalGui(tk.Tk):
         self.after(80, self._drain_queue)
         # Verbose is opt-in: force OFF in config when opening the monitor
         self.after(150, self._ensure_verbose_off_default)
+        self.after(200, self._refresh_wifi_state)
 
     def _build_ui(self):
         header = ttk.Frame(self, padding=(8, 8, 8, 4))
@@ -143,6 +166,9 @@ class JournalGui(tk.Tk):
 
         self.btn_verbose = ttk.Button(btn_row, text="Verbose: OFF", command=self.toggle_verbose)
         self.btn_verbose.pack(side=tk.LEFT, padx=4)
+
+        self.btn_wifi = ttk.Button(btn_row, text="WiFi: OFF", command=self.toggle_wifi)
+        self.btn_wifi.pack(side=tk.LEFT, padx=4)
 
         self.status_var = tk.StringVar(value="Starting…")
         ttk.Label(btn_row, textvariable=self.status_var).pack(side=tk.RIGHT)
@@ -181,12 +207,15 @@ class JournalGui(tk.Tk):
         self.text.tag_configure("ignore", foreground="#ff2222")
         self.text.tag_configure("warn", foreground="#ffcc33")
         self.text.tag_configure("ok", foreground="#66ff66")
+        self.text.tag_configure("command", foreground="blue")
+
         # Ensure colored tags win over the default foreground
         self.text.tag_raise("ignore")
         self.text.tag_raise("mismatch")
         self.text.tag_raise("error")
         self.text.tag_raise("warn")
         self.text.tag_raise("ok")
+        self.text.tag_raise("command")
 
     def _journal_cmd(self) -> list[str]:
         # -o cat = message text only (no host/unit/pid/timestamp noise)
@@ -295,6 +324,11 @@ class JournalGui(tk.Tk):
         line = (line or "").replace("\r", "").rstrip("\n")
         if not line.strip():
             return
+        
+        import re
+        COMMAND_RE = re.compile(r"#[^\s]+")
+        start = self.text.index(tk.END)
+
         tag = self._line_tag(line)
         self.text.configure(state=tk.NORMAL)
         # insert(..., tag) is reliable with wrap=WORD; index +Nc often misses
@@ -305,6 +339,15 @@ class JournalGui(tk.Tk):
         else:
             self.text.insert(tk.END, line + "\n")
 
+        # Apply command tag to only matching words
+        for m in COMMAND_RE.finditer(line):
+            cmd_start = f"{start}+{m.start()}c"
+            cmd_end = f"{start}+{m.end()}c"
+            self.text.tag_add("command", cmd_start, cmd_end)
+            self.text.tag_raise("command")
+            print("MATCH:", m.group())
+        print("FINDALL:", COMMAND_RE.findall(line))
+        
         # Trim old lines
         end_line = int(float(self.text.index("end-1c").split(".")[0]))
         if end_line > MAX_LINES:
@@ -342,6 +385,9 @@ class JournalGui(tk.Tk):
 
     def _update_verbose_button(self):
         self.btn_verbose.config(text=f"Verbose: {'ON' if self._verbose else 'OFF'}")
+
+    def _update_wifi_button(self):
+        self.btn_wifi.config(text=f"WiFi: {'ON' if self._wifi else 'OFF'}")
 
     def _ensure_verbose_off_default(self):
         """Verbose is off by default when opening Service Monitor."""
@@ -434,6 +480,67 @@ class JournalGui(tk.Tk):
                 err
                 or "Authentication failed or was cancelled.\n"
                 "Use the admin password when prompted.",
+            )
+
+    def _refresh_wifi_state(self):
+        def work():
+            ok, data = _run_service_config(["--get-wifi"])
+            wifi = bool(data.get("wifi")) if ok else False
+            err = "" if ok else (data.get("error") or "could not read wifi")
+            self.after(0, lambda: self._on_wifi_state(ok, wifi, err))
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _on_wifi_state(self, ok: bool, wifi: bool, err: str):
+        if ok:
+            self._wifi = bool(wifi)
+            self._update_wifi_button()
+        else:
+            self._wifi = False
+            self._update_wifi_button()
+            if err:
+                self.status_var.set(f"WiFi status unavailable: {err}")
+
+    def toggle_wifi(self):
+        new_val = not self._wifi
+        label = "ON" if new_val else "OFF"
+        if not messagebox.askyesno(
+            "Toggle WiFi mode",
+            f"Turn service WiFi mode {label}?\n\n"
+            f"This sets wifi in geofence.conf (same as --wifi) and restarts "
+            f"{SERVICE_NAME}.\n\n"
+            f"You will be asked for an admin password.",
+        ):
+            return
+        self.btn_wifi.config(state=tk.DISABLED)
+        self.status_var.set(f"Authenticate to set WiFi {label}…")
+
+        def work():
+            ok, data = _run_service_config(
+                ["--set-wifi", "on" if new_val else "off"],
+                ask_password=True,
+            )
+            err = "" if ok else (data.get("error") or data.get("restart") or "failed")
+            wifi = bool(data.get("wifi", new_val)) if ok else self._wifi
+            self.after(0, lambda: self._on_wifi_toggled(ok, wifi, err))
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _on_wifi_toggled(self, ok: bool, wifi: bool, err: str):
+        self.btn_wifi.config(state=tk.NORMAL)
+        if ok:
+            self._wifi = wifi
+            self._update_wifi_button()
+            self.status_var.set(f"WiFi {'ON' if wifi else 'OFF'} — following…")
+            self.start_follow()
+        else:
+            self.status_var.set("WiFi toggle failed")
+            messagebox.showerror(
+                "WiFi toggle failed",
+                err
+                or "Authentication failed or was cancelled.\n"
+                "Use the admin password when prompted.\n"
+                "Also copy tools/service_config.py to /opt/geofence-tools/.",
             )
 
     def restart_service(self):
